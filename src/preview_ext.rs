@@ -76,8 +76,11 @@ pub fn markdown_extensions(
     // blocks it's editing. A list item or line with nothing in it yet is
     // drawn by a view of its own, with a paragraph for the editor.
     let nested = Arc::new(OnceLock::new());
-    let state = live.clone();
-    let table = || crate::live::TablePlugin::new(state.clone());
+    let table = {
+        let state = live.clone();
+        let nested = nested.clone();
+        move || crate::live::TablePlugin::new(state.clone(), nested.clone())
+    };
     let live = crate::live::LiveBlockPlugin::new(
         live.clone(),
         preview.downgrade(),
@@ -264,6 +267,10 @@ impl MarkdownPlugin for AlertPlugin {
 struct Formula {
     tex: String,
     style: MathStyle,
+}
+
+pub(crate) fn inline_math_node(tex: &str, source: &str) -> MarkdownNode {
+    formula_node(tex, MathStyle::Inline, source)
 }
 
 fn formula_node(tex: &str, style: MathStyle, source: &str) -> MarkdownNode {

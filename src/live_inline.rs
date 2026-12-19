@@ -105,11 +105,31 @@ pub struct Conceal {
     pub owner: Option<Range<usize>>,
 }
 
+/// An inline math formula in the source text that renders as an atomic SVG
+/// when the caret isn't touching it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MathAtom {
+    pub range: Range<usize>,
+    pub tex: String,
+    pub source: String,
+}
+
+/// An inline math formula rendered as a single `U+FFFC` atom in [`Display`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownAtom {
+    /// Byte range of the `U+FFFC` placeholder inside [`Display::text`].
+    pub range: Range<usize>,
+    pub tex: String,
+    pub source: String,
+}
+
 /// The formatting and marks of a piece of source.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Analysis {
     pub styles: Vec<(Range<usize>, Style)>,
     pub conceals: Vec<Conceal>,
+    /// Inline math formulas that may render as atomic SVGs when untouched.
+    pub atoms: Vec<MathAtom>,
     /// Links, by the source they span, and where they lead.
     pub links: Vec<(Range<usize>, String)>,
     /// Whether it has what the preview draws as objects (images, math,
@@ -174,6 +194,17 @@ pub fn analyze(source: &str, mode: Mode) -> Analysis {
         .filter_map(|(range, url)| Some((unshield(range, SHIELD.len())?, url)))
         .collect();
     analysis.objects = shifted.objects;
+    analysis.atoms = shifted
+        .atoms
+        .into_iter()
+        .filter_map(|atom| {
+            Some(MathAtom {
+                range: unshield(atom.range, SHIELD.len())?,
+                tex: atom.tex,
+                source: atom.source,
+            })
+        })
+        .collect();
     analysis.conceals = shifted
         .conceals
         .into_iter()
@@ -282,9 +313,21 @@ fn inlines(children: &[Node], source: &str, out: &mut Analysis) {
             Node::Emphasis(node) => styled(&range, &node.children, Style::italic(), source, out),
             Node::Delete(node) => styled(&range, &node.children, Style::strike(), source, out),
             Node::InlineCode(_) => inline_code(source, &range, out),
-            Node::InlineMath(_) => {
-                out.objects = true;
-                out.styles.push((range, Style::code()))
+            Node::InlineMath(math) => {
+                let following = source.get(range.end..).and_then(|rest| rest.chars().next());
+                if crate::preview_ext::is_inline_math(&math.value, following) {
+                    out.objects = true;
+                    out.atoms.push(MathAtom {
+                        range: range.clone(),
+                        tex: math.value.clone(),
+                        source: source[range.clone()].to_string(),
+                    });
+                    out.conceals.push(Conceal {
+                        range: range.clone(),
+                        replacement: "\u{FFFC}",
+                        owner: Some(range),
+                    });
+                }
             }
             Node::Link(link) => {
                 out.links.push((range.clone(), link.url.clone()));
@@ -473,6 +516,8 @@ pub struct Display {
     segments: Vec<Segment>,
     /// The formatting of the text drawn, in order, without overlaps.
     pub styles: Vec<(Range<usize>, Style)>,
+    /// Inline math formulas concealed as `U+FFFC` atoms, in order.
+    pub atoms: Vec<ShownAtom>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -513,23 +558,40 @@ impl Display {
             display.copy(source, at..range.start);
             let shown = display.text.len();
             display.text.push_str(conceal.replacement);
+            let shown_range = shown..display.text.len();
+            if conceal.replacement == "\u{FFFC}"
+                && let Some(atom) = analysis.atoms.iter().find(|atom| atom.range == range)
+            {
+                display.atoms.push(ShownAtom {
+                    range: shown_range.clone(),
+                    tex: atom.tex.clone(),
+                    source: atom.source.clone(),
+                });
+            }
             display.segments.push(Segment {
                 source: range.clone(),
-                shown: shown..display.text.len(),
+                shown: shown_range,
                 copied: false,
             });
             at = range.end;
         }
         display.copy(source, at..source.len());
 
-        // Formatting, with the marks shown near the caret dimmed.
+        // Formatting, with the marks shown near the caret dimmed. Expanded
+        // inline math formulas show as monospace code rather than dimmed syntax.
         let mut styles: Vec<(Range<usize>, Style)> = analysis.styles.clone();
         if let Some(selection) = selection {
             for conceal in &analysis.conceals {
                 if let Some(owner) = &conceal.owner
                     && touches(owner, selection)
+                    && conceal.replacement != "\u{FFFC}"
                 {
                     styles.push((conceal.range.clone(), Style::syntax()));
+                }
+            }
+            for atom in &analysis.atoms {
+                if touches(&atom.range, selection) {
+                    styles.push((atom.range.clone(), Style::code()));
                 }
             }
         }
@@ -793,5 +855,41 @@ mod tests {
         assert_eq!(next_word("hello big world", 5), 9);
         assert_eq!(previous_word("hello big world", 10), 6);
         assert_eq!(word_at("hello big world", 7), 6..9);
+    }
+
+    #[test]
+    fn conceals_and_expands_individual_inline_math_atoms() {
+        let source = "a $x^2$ b $y_1$ c";
+        let analysis = analyze(source, Mode::Prose);
+        assert_eq!(analysis.atoms.len(), 2);
+
+        // With no caret (e.g. unedited table cell), both formulas stay atoms.
+        let hidden = Display::new(source, &analysis, None);
+        assert_eq!(hidden.text, "a \u{FFFC} b \u{FFFC} c");
+        assert_eq!(hidden.atoms.len(), 2);
+        assert_eq!(hidden.atoms[0].tex, "x^2");
+        assert_eq!(hidden.atoms[1].tex, "y_1");
+        assert_eq!(hidden.to_source(2), 2);
+        assert_eq!(hidden.to_source(2 + '\u{FFFC}'.len_utf8()), 7);
+        assert_eq!(hidden.to_display(10), 8);
+
+        // Touching the first formula expands ONLY the first formula.
+        let caret = 4..4;
+        let first_open = Display::new(source, &analysis, Some(&caret));
+        assert_eq!(first_open.text, "a $x^2$ b \u{FFFC} c");
+        assert_eq!(first_open.atoms.len(), 1);
+        assert_eq!(first_open.atoms[0].tex, "y_1");
+        assert!(
+            first_open
+                .styles
+                .iter()
+                .any(|(range, style)| *range == (2..7) && style.code)
+        );
+
+        // Prices stay plain text, never math atoms.
+        let price = "costs $5 and $10";
+        let price_analysis = analyze(price, Mode::Prose);
+        assert!(price_analysis.atoms.is_empty());
+        assert_eq!(Display::new(price, &price_analysis, None).text, price);
     }
 }

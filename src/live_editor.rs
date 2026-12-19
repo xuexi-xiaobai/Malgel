@@ -10,6 +10,7 @@
 use std::{
     collections::HashMap,
     ops::{Range, RangeInclusive},
+    sync::Arc,
     time::Duration,
 };
 
@@ -37,6 +38,7 @@ use gpui_kit::{
             SelectToStartOfLine,
         },
         menu::ContextMenuExt as _,
+        text::MarkdownExtensions,
         tooltip::Tooltip,
     },
     div, fill, point, px, size,
@@ -146,6 +148,12 @@ pub struct LiveEditor {
     cell_geometry: HashMap<u64, LeafGeometry>,
     /// Where the editor was drawn.
     bounds: Option<Bounds<Pixels>>,
+    /// Generation of the currently open editable target; stale companion
+    /// probes from earlier parses are dropped.
+    generation: u64,
+    /// Preview extensions used to render untouched inline math SVGs inside
+    /// the active paragraph and unedited table cells.
+    extensions: Option<Arc<MarkdownExtensions>>,
     /// The other paragraphs of the list or quote being edited, drawn the
     /// same way, by where they start in the document: where they were laid
     /// out and how they map, for clicks on them.
@@ -196,6 +204,8 @@ impl LiveEditor {
             cells: Vec::new(),
             cell_geometry: HashMap::new(),
             bounds: None,
+            generation: 0,
+            extensions: None,
             companions: HashMap::new(),
             object_companions: HashMap::new(),
             concealed: false,
@@ -207,6 +217,16 @@ impl LiveEditor {
             blink: None,
             placement: None,
         }
+    }
+
+    /// Supply the preview's markdown extensions so untouched inline math
+    /// formulas and unedited table cells stay rendered as SVGs.
+    pub fn set_extensions(&mut self, extensions: MarkdownExtensions) {
+        self.extensions = Some(Arc::new(extensions));
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn value(&self) -> &str {
@@ -232,6 +252,7 @@ impl LiveEditor {
         mode: Mode,
         frame: Frame,
         line_prefix: String,
+        generation: u64,
         cx: &mut Context<Self>,
     ) {
         // A drag across a table's cells goes on as the next cell opens.
@@ -242,6 +263,7 @@ impl LiveEditor {
         self.cell_head = None;
         self.text = text;
         self.origin = origin;
+        self.generation = generation;
         self.frame = frame;
         self.companions.clear();
         self.object_companions.clear();
@@ -397,13 +419,31 @@ impl LiveEditor {
     }
 
     /// Where another paragraph of the list or quote was laid out.
-    pub fn companion_drawn(&mut self, start: usize, geometry: LeafGeometry, display: Display) {
+    pub fn companion_drawn(
+        &mut self,
+        generation: u64,
+        start: usize,
+        geometry: LeafGeometry,
+        display: Display,
+    ) {
+        if generation != self.generation {
+            return;
+        }
         self.companions.insert(start, (geometry, display));
     }
 
     /// Where an object-holding sibling paragraph or display-math block was
     /// laid out.
-    pub fn object_companion_drawn(&mut self, start: usize, end: usize, bounds: Bounds<Pixels>) {
+    pub fn object_companion_drawn(
+        &mut self,
+        generation: u64,
+        start: usize,
+        end: usize,
+        bounds: Bounds<Pixels>,
+    ) {
+        if generation != self.generation {
+            return;
+        }
         self.object_companions.insert(start, (end, bounds));
     }
 
@@ -442,10 +482,8 @@ impl LiveEditor {
                 .unwrap_or(std::cmp::Ordering::Equal)
         })?;
         let index = geometry.index_for_position(point);
-        Some((
-            cell,
-            start + display.to_source(index.min(display.text.len())),
-        ))
+        let local = atom_or_index_offset(geometry, display, point, index);
+        Some((cell, start + local))
     }
 
     /// The cells selected by dragging, as rows and columns.
@@ -608,7 +646,7 @@ impl LiveEditor {
     pub fn offset_at(&self, position: Point<Pixels>) -> Option<usize> {
         let (geometry, display) = self.drawn.as_ref()?;
         let index = geometry.index_for_position(position);
-        Some(display.to_source(index.min(display.text.len())))
+        Some(atom_or_index_offset(geometry, display, position, index))
     }
 
     /// The source offset on the row at `y` (relative to the caret's row,
@@ -1112,18 +1150,95 @@ fn text_mark(style: &Style, highlight: Hsla) -> TextMark {
 }
 
 /// The text drawn, as a paragraph for GPUI Kit to lay out under `key`.
+/// Inline math formulas concealed as `U+FFFC` become atomic `InlineNode::custom`
+/// objects so untouched formulas stay rendered as SVGs.
 pub fn paragraph(display: &Display, key: u64, highlight: Hsla) -> Paragraph {
-    let marks = display
-        .styles
+    let mut paragraph = Paragraph::default();
+    if display.atoms.is_empty() {
+        let marks = display
+            .styles
+            .iter()
+            .filter_map(|(range, style)| {
+                let mark = text_mark(style, highlight);
+                (mark != TextMark::default()).then(|| (range.clone(), mark))
+            })
+            .collect();
+        paragraph.push(InlineNode::new(display.text.clone()).marks(marks));
+        return paragraph.with_leaf_key(key);
+    }
+    let mut at = 0usize;
+    for atom in &display.atoms {
+        if atom.range.start > at {
+            push_text_run(
+                &mut paragraph,
+                &display.text,
+                at..atom.range.start,
+                &display.styles,
+                highlight,
+            );
+        }
+        paragraph.push(InlineNode::custom(crate::preview_ext::inline_math_node(
+            &atom.tex,
+            &atom.source,
+        )));
+        at = atom.range.end;
+    }
+    if at < display.text.len() {
+        push_text_run(
+            &mut paragraph,
+            &display.text,
+            at..display.text.len(),
+            &display.styles,
+            highlight,
+        );
+    }
+    paragraph.with_leaf_key(key)
+}
+
+fn push_text_run(
+    paragraph: &mut Paragraph,
+    text: &str,
+    span: Range<usize>,
+    styles: &[(Range<usize>, Style)],
+    highlight: Hsla,
+) {
+    let marks = styles
         .iter()
         .filter_map(|(range, style)| {
+            let start = range.start.max(span.start);
+            let end = range.end.min(span.end);
+            if start >= end {
+                return None;
+            }
             let mark = text_mark(style, highlight);
-            (mark != TextMark::default()).then(|| (range.clone(), mark))
+            (mark != TextMark::default()).then(|| (start - span.start..end - span.start, mark))
         })
         .collect();
-    let mut paragraph = Paragraph::default();
-    paragraph.push(InlineNode::new(display.text.clone()).marks(marks));
-    paragraph.with_leaf_key(key)
+    paragraph.push(InlineNode::new(text[span].to_string()).marks(marks));
+}
+
+/// Clicking directly on a concealed inline math SVG atom places the caret just
+/// inside its `$…$` source delimiters so that only that formula expands.
+fn atom_or_index_offset(
+    geometry: &LeafGeometry,
+    display: &Display,
+    position: Point<Pixels>,
+    index: usize,
+) -> usize {
+    if let Some(atom_range) = geometry.atom_at(position) {
+        let start = display.to_source(atom_range.start);
+        let end = display.to_source(atom_range.end);
+        if end.saturating_sub(start) > 2 {
+            let inside = if index <= atom_range.start {
+                start + 1
+            } else {
+                end - 1
+            };
+            return inside;
+        }
+        return start;
+    }
+    display.to_source(index.min(display.text.len()))
 }
 
 /// Where a block stands: after a block of the kind `before`, ending its
@@ -1152,12 +1267,21 @@ pub fn render_after(
     block.render(0, flow, render, window, cx)
 }
 
-/// How the preview renders, with link clicks left to the editor.
-pub fn render_context(window: &Window, cx: &App) -> RenderContext {
+/// How the preview renders, optionally reusing `extensions` so untouched
+/// inline math formulas stay rendered as SVGs.
+pub fn render_context_with(
+    window: &Window,
+    cx: &App,
+    extensions: Option<&MarkdownExtensions>,
+) -> RenderContext {
     let body = window.text_style().font_size.to_pixels(window.rem_size());
-    RenderContext::from_app(cx)
+    let render = RenderContext::from_app(cx)
         .with_body_font_size(body)
-        .on_link_click(|_, _, _, _| {})
+        .on_link_click(|_, _, _, _| {});
+    match extensions {
+        Some(extensions) => render.with_markdown_extensions(Arc::new(extensions.clone())),
+        None => render,
+    }
 }
 
 fn column_align(align: AlignKind) -> ColumnAlign {
@@ -1220,7 +1344,7 @@ impl Render for LiveEditor {
         let theme = cx.theme();
         let (selection_color, caret_color) = (theme.selection, theme.caret);
         let highlight = theme.warning.opacity(0.3);
-        let render = render_context(window, cx);
+        let render = render_context_with(window, cx, self.extensions.as_deref());
         let text = paragraph(&display, ACTIVE_LEAF, highlight);
         self.cells.clear();
         let (block, before) = match &self.frame {

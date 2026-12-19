@@ -11,7 +11,10 @@
 use std::{
     collections::HashMap,
     ops::Range,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use gpui_kit::{
@@ -554,6 +557,9 @@ pub struct LiveState {
     /// The top-level block holding it, whose other paragraphs are drawn
     /// so clicks on them can be placed.
     focus: Mutex<Option<Range<usize>>>,
+    /// Bumped each time a target opens so stale probes still on screen
+    /// before a reparse finishes cannot overwrite the new target's click map.
+    generation: AtomicU64,
 }
 
 impl LiveState {
@@ -571,6 +577,14 @@ impl LiveState {
 
     pub fn get(&self) -> Option<Editable> {
         self.editable.lock().expect("live state poisoned").clone()
+    }
+
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 }
 
@@ -617,7 +631,7 @@ enum Part {
     },
     /// Another paragraph of the list or quote being edited, starting at
     /// `start`, drawn the same way so a click on it can be placed.
-    Companion { start: usize },
+    Companion { start: usize, generation: u64 },
     /// Another paragraph (or display-math block) of the list or quote being
     /// edited that holds objects (inline math, images, HTML): kept rendered
     /// with the preview plugins while its bounds remain clickable.
@@ -625,6 +639,7 @@ enum Part {
         start: usize,
         end: usize,
         markdown: SharedString,
+        generation: u64,
     },
     /// A block drawn by a view of its own with an empty paragraph the editor
     /// stands in for: an empty list item, or a blank line after the block.
@@ -783,6 +798,7 @@ impl MarkdownPlugin for LiveBlockPlugin {
                         focus.start <= range.start && range.end <= focus.end
                     }) =>
             {
+                let generation = self.state.generation();
                 let node_source = cx.node_source(node).unwrap_or_default();
                 let is_object = crate::live_inline::analyze(node_source, Mode::Prose).objects
                     || crate::preview_ext::display_math_source(node_source).is_some();
@@ -794,9 +810,13 @@ impl MarkdownPlugin for LiveBlockPlugin {
                         start: range.start,
                         end: range.end,
                         markdown: clean_companion_markdown(node_source, indent, in_quote).into(),
+                        generation,
                     }
                 } else {
-                    Part::Companion { start: range.start }
+                    Part::Companion {
+                        start: range.start,
+                        generation,
+                    }
                 }
             }
             (_, Node::Math(_))
@@ -805,6 +825,7 @@ impl MarkdownPlugin for LiveBlockPlugin {
                         focus.start <= range.start && range.end <= focus.end
                     }) =>
             {
+                let generation = self.state.generation();
                 let node_source = cx.node_source(node).unwrap_or_default();
                 let prefix = line_prefix(source, position.start.offset);
                 let in_quote = prefix.contains('>');
@@ -813,6 +834,7 @@ impl MarkdownPlugin for LiveBlockPlugin {
                     start: range.start,
                     end: range.end,
                     markdown: clean_companion_markdown(node_source, indent, in_quote).into(),
+                    generation,
                 }
             }
             _ => return None,
@@ -844,7 +866,7 @@ impl MarkdownPlugin for LiveBlockPlugin {
                     None => div().w_full().child(content).into_any_element(),
                 }
             }
-            Part::Companion { start } => {
+            Part::Companion { start, generation } => {
                 let source = node.as_markdown();
                 let analysis = crate::live_inline::analyze(source, Mode::Prose);
                 let display = crate::live_inline::Display::new(source, &analysis, None);
@@ -853,11 +875,11 @@ impl MarkdownPlugin for LiveBlockPlugin {
                     .warning
                     .opacity(0.3);
                 let paragraph = crate::live_editor::paragraph(&display, key, highlight);
-                let render = crate::live_editor::render_context(window, cx);
+                let render = crate::live_editor::render_context_with(window, cx, self.nested.get());
                 let block = gpui_kit::base::text::editor_host::BlockNode::Paragraph(paragraph);
                 let element =
                     crate::live_editor::render_after(&block, Neighbor::None, &render, window, cx);
-                let start = *start;
+                let (start, generation) = (*start, *generation);
                 let editor = editor.downgrade();
                 div()
                     .w_full()
@@ -866,7 +888,7 @@ impl MarkdownPlugin for LiveBlockPlugin {
                         move |mut leaves, cx| {
                             if let Some(geometry) = leaves.remove(&key) {
                                 _ = editor.update(cx, |editor, _| {
-                                    editor.companion_drawn(start, geometry, display)
+                                    editor.companion_drawn(generation, start, geometry, display)
                                 });
                             }
                         },
@@ -877,6 +899,7 @@ impl MarkdownPlugin for LiveBlockPlugin {
                 start,
                 end,
                 markdown,
+                generation,
             } => {
                 let Some(extensions) = self.nested.get() else {
                     return div().into_any_element();
@@ -890,11 +913,11 @@ impl MarkdownPlugin for LiveBlockPlugin {
                         &self.env,
                     ))
                     .into_any_element();
-                let (start, end) = (*start, *end);
+                let (start, end, generation) = (*start, *end, *generation);
                 let editor = editor.downgrade();
                 crate::live_editor::BoundsProbe::new(content, move |bounds, cx| {
                     _ = editor.update(cx, |editor, _| {
-                        editor.object_companion_drawn(start, end, bounds);
+                        editor.object_companion_drawn(generation, start, end, bounds);
                     });
                 })
                 .into_any_element()
@@ -1005,7 +1028,7 @@ impl LiveBlockPlugin {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let render = crate::live_editor::render_context(window, cx);
+        let render = crate::live_editor::render_context_with(window, cx, self.nested.get());
         // Drawn as the editor draws a table: what's rendered here goes
         // without plugins, and a table can be one of theirs.
         if let Some(model) = live_table::shown_in(markdown) {
@@ -1040,11 +1063,12 @@ impl LiveBlockPlugin {
 /// its height whether or not the table is being edited.
 pub struct TablePlugin {
     state: Arc<LiveState>,
+    nested: Arc<OnceLock<MarkdownExtensions>>,
 }
 
 impl TablePlugin {
-    pub fn new(state: Arc<LiveState>) -> Self {
-        Self { state }
+    pub fn new(state: Arc<LiveState>, nested: Arc<OnceLock<MarkdownExtensions>>) -> Self {
+        Self { state, nested }
     }
 }
 
@@ -1075,7 +1099,7 @@ impl MarkdownPlugin for TablePlugin {
             .warning
             .opacity(0.3);
         let block = crate::live_editor::table(model, highlight);
-        let render = crate::live_editor::render_context(window, cx);
+        let render = crate::live_editor::render_context_with(window, cx, self.nested.get());
         div()
             .w_full()
             .child(crate::live_editor::render_after(

@@ -251,13 +251,14 @@ impl DocumentView {
 
         let preview_env = Arc::new(crate::html_block::PreviewEnv::default());
         let live_state = Arc::new(live::LiveState::default());
+        let markdown_extensions =
+            preview_ext::markdown_extensions(&preview, &preview_env, &live_state);
+        live_editor.update(cx, |editor, _| {
+            editor.set_extensions(markdown_extensions.clone());
+        });
         let mut this = Self {
             editor,
-            markdown_extensions: preview_ext::markdown_extensions(
-                &preview,
-                &preview_env,
-                &live_state,
-            ),
+            markdown_extensions,
             preview_env,
             live_editor,
             live_editable: None,
@@ -838,8 +839,9 @@ impl DocumentView {
         let prefix = editable.line_prefix.clone();
         self.live_typing = None;
         self.live_filling = true;
+        let generation = self.live_state.bump_generation();
         self.live_editor.update(cx, |editor, cx| {
-            editor.set_value(text, range.start, mode, frame, prefix, cx);
+            editor.set_value(text, range.start, mode, frame, prefix, generation, cx);
             editor.set_selected_range(local_selection.clone(), cx);
             editor.focus(window, cx);
         });
@@ -1422,8 +1424,9 @@ impl DocumentView {
         let expected_origin = first.range.start;
         let caret = first.range.end;
         self.live_open(first, caret..caret, window, cx);
+        let expected_generation = self.live_editor.read(cx).generation();
         self.live_editor.update(cx, |editor, cx| editor.conceal(cx));
-        self.live_place(press, expected_origin, 20, window, cx);
+        self.live_place(press, expected_origin, expected_generation, 20, window, cx);
     }
 
     /// Open an object-holding sibling block (e.g. a list item containing
@@ -1440,8 +1443,9 @@ impl DocumentView {
         let expected_origin = editable.range.start;
         let caret = editable.range.end;
         self.live_open(editable, caret..caret, window, cx);
+        let expected_generation = self.live_editor.read(cx).generation();
         self.live_editor.update(cx, |editor, cx| editor.conceal(cx));
-        self.live_place_in(press, expected_origin, 20, window, cx);
+        self.live_place_in(press, expected_origin, expected_generation, 20, window, cx);
     }
 
     /// Once what was opened for a click is laid out, edit it where `press`
@@ -1450,6 +1454,7 @@ impl DocumentView {
         &mut self,
         press: Point<Pixels>,
         expected_origin: usize,
+        expected_generation: u64,
         frames: u8,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1458,7 +1463,8 @@ impl DocumentView {
         window.on_next_frame(move |window, cx| {
             _ = document.update(cx, |this, cx| {
                 let editor = this.live_editor.read(cx);
-                let hit = (editor.origin() == expected_origin)
+                let hit = (editor.origin() == expected_origin
+                    && editor.generation() == expected_generation)
                     .then(|| editor.locate_hit(press))
                     .flatten();
                 match hit {
@@ -1467,9 +1473,14 @@ impl DocumentView {
                         let source = this.editor.read(cx).value().to_string();
                         this.live_open_object(&source, start, press, window, cx);
                     }
-                    None if frames > 0 => {
-                        this.live_place(press, expected_origin, frames - 1, window, cx)
-                    }
+                    None if frames > 0 => this.live_place(
+                        press,
+                        expected_origin,
+                        expected_generation,
+                        frames - 1,
+                        window,
+                        cx,
+                    ),
                     None => {
                         // Never laid out: just show it.
                         let at = this
@@ -1491,6 +1502,7 @@ impl DocumentView {
         &mut self,
         press: Point<Pixels>,
         expected_origin: usize,
+        expected_generation: u64,
         frames: u8,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1499,16 +1511,23 @@ impl DocumentView {
         window.on_next_frame(move |window, cx| {
             _ = document.update(cx, |this, cx| {
                 let editor = this.live_editor.read(cx);
-                let offset = (editor.origin() == expected_origin && editor.text_bounds().is_some())
-                    .then(|| editor.offset_at(press))
-                    .flatten();
+                let offset = (editor.origin() == expected_origin
+                    && editor.generation() == expected_generation
+                    && editor.text_bounds().is_some())
+                .then(|| editor.offset_at(press))
+                .flatten();
                 match offset {
                     Some(local) => {
                         this.live_open_at(expected_origin + local, window, cx);
                     }
-                    None if frames > 0 => {
-                        this.live_place_in(press, expected_origin, frames - 1, window, cx)
-                    }
+                    None if frames > 0 => this.live_place_in(
+                        press,
+                        expected_origin,
+                        expected_generation,
+                        frames - 1,
+                        window,
+                        cx,
+                    ),
                     None => {
                         let at = this
                             .live_editable
