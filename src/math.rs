@@ -222,7 +222,12 @@ fn typeset(body: &str, font_size: f32, color: &str) -> Result<Page, String> {
          {body}\n"
     );
 
-    let document = typst_world::compile(source, VirtualFiles::new(), &typst_world::BUNDLED_FONTS)
+    let fonts = if body.is_ascii() {
+        &typst_world::BUNDLED_FONTS
+    } else {
+        &typst_world::DOCUMENT_FONTS
+    };
+    let document = typst_world::compile(source, VirtualFiles::new(), fonts)
         .map_err(|error| format!("Couldn’t typeset the formula: {error}."))?;
     document
         .pages()
@@ -373,5 +378,19 @@ mod tests {
         ] {
             assert!(checked_typst(tex, MathStyle::Display).is_ok(), "{tex}");
         }
+    }
+
+    #[test]
+    fn renders_cjk_text_with_system_font_fallback() {
+        let tex = r"\underbrace{OC_Y + Y^p GC_Y}_{\text{机会成本与治理成本}}";
+        let rendered = render(tex, MathStyle::Display, 16., "#000000ff").unwrap();
+        assert!(rendered.svg.starts_with("<svg"));
+        assert!(rendered.width > 40. && rendered.height > 15.);
+
+        // With system fonts, distinct Chinese characters must not collapse into
+        // the same missing-glyph (.notdef) tofu box.
+        let a = render(r"\text{中}", MathStyle::Inline, 16., "#000000ff").unwrap();
+        let b = render(r"\text{文}", MathStyle::Inline, 16., "#000000ff").unwrap();
+        assert_ne!(a.svg, b.svg);
     }
 }
