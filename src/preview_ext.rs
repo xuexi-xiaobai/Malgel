@@ -494,40 +494,41 @@ fn render_math_overflow_box(
         .use_keyed_state(scroll_id.clone(), cx, |_, _| ScrollHandle::default())
         .read(cx)
         .clone();
-    div()
-        .id(id.clone())
-        .relative()
+    v_flex()
         .w_full()
-        .pb(px(14.))
+        .gap_1()
         .child(
-            // Left-aligned when scrolling horizontally so the left edge of a
-            // wide equation is never clipped by flexbox centering.
             div()
-                .id(scroll_id)
+                .relative()
                 .w_full()
-                .overflow_x_scroll()
-                .lock_scroll_axis()
-                .track_scroll(&scroll_handle)
                 .child(
+                    // Left-aligned when scrolling horizontally so the left edge
+                    // of a wide equation is never clipped by flexbox centering.
                     div()
-                        .flex_none()
-                        .w(px(w))
-                        .child(math_image_sized(math, w, h)),
-                ),
+                        .id(scroll_id)
+                        .w_full()
+                        .overflow_x_scroll()
+                        .lock_scroll_axis()
+                        .track_scroll(&scroll_handle)
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(w))
+                                .child(math_image_sized(math, w, h)),
+                        ),
+                )
+                .child(ScrollableMask::vertical_wheel(&scroll_handle)),
         )
-        .child(ScrollableMask::vertical_wheel(&scroll_handle))
         .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .h(px(12.))
-                .child(
-                    Scrollbar::horizontal(&scroll_handle)
-                        .id(SharedString::from(format!("{id}-sb")))
-                        .mode(ScrollbarMode::Always),
-                ),
+            // Keep the scrollbar in its own strip below the formula and bind
+            // its viewport to this strip so it never overlays subscripts or
+            // underbraces.
+            div().relative().w_full().h(px(18.)).child(
+                Scrollbar::horizontal(&scroll_handle)
+                    .id(SharedString::from(format!("{id}-sb")))
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout(),
+            ),
         )
         .into_any_element()
 }
