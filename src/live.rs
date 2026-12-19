@@ -439,6 +439,13 @@ pub fn frame_for(source: &str, editable: &Editable) -> Frame {
             level: *level,
             before: neighbors(source, editable.range.start).0,
         },
+        Target::Raw { code: true }
+            if source
+                .get(editable.range.clone())
+                .is_some_and(|raw| crate::preview_ext::display_math_source(raw).is_some()) =>
+        {
+            Frame::Math
+        }
         Target::Raw { code: true } => Frame::Code,
         Target::Cell { .. } => {
             live_table::model_at(source, editable).map_or(Frame::Text, Frame::Table)
@@ -874,7 +881,8 @@ impl MarkdownPlugin for LiveBlockPlugin {
                 let highlight = gpui_kit::component::ActiveTheme::theme(cx)
                     .warning
                     .opacity(0.3);
-                let paragraph = crate::live_editor::paragraph(&display, key, highlight);
+                let colors = crate::live_editor::math_colors(cx);
+                let paragraph = crate::live_editor::paragraph(&display, key, highlight, colors);
                 let render = crate::live_editor::render_context_with(window, cx, self.nested.get());
                 let block = gpui_kit::base::text::editor_host::BlockNode::Paragraph(paragraph);
                 let element =
@@ -1035,7 +1043,8 @@ impl LiveBlockPlugin {
             let highlight = gpui_kit::component::ActiveTheme::theme(cx)
                 .warning
                 .opacity(0.3);
-            let block = crate::live_editor::table(&model, highlight);
+            let colors = crate::live_editor::math_colors(cx);
+            let block = crate::live_editor::table(&model, highlight, colors);
             return div()
                 .w_full()
                 .child(crate::live_editor::render_after(
@@ -1098,7 +1107,8 @@ impl MarkdownPlugin for TablePlugin {
         let highlight = gpui_kit::component::ActiveTheme::theme(cx)
             .warning
             .opacity(0.3);
-        let block = crate::live_editor::table(model, highlight);
+        let colors = crate::live_editor::math_colors(cx);
+        let block = crate::live_editor::table(model, highlight, colors);
         let render = crate::live_editor::render_context_with(window, cx, self.nested.get());
         div()
             .w_full()

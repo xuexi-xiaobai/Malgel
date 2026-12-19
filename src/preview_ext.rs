@@ -8,9 +8,9 @@ use std::{
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{
-    App, FontWeight, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit,
-    ParentElement as _, Rgba, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, WeakEntity, Window,
+    AnyElement, App, FontWeight, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    ObjectFit, ParentElement as _, Rgba, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, WeakEntity, Window,
     base::TextViewState,
     component::{
         ActiveTheme as _, Icon, Sizable as _,
@@ -24,7 +24,7 @@ use gpui_kit::{
     },
     div, img,
     prelude::FluentBuilder as _,
-    px,
+    px, rgb,
 };
 
 use crate::{
@@ -40,7 +40,7 @@ pub fn markdown_extensions(
     preview: &gpui_kit::Entity<TextViewState>,
     env: &Arc<PreviewEnv>,
     live: &Arc<crate::live::LiveState>,
-) -> MarkdownExtensions {
+) -> (MarkdownExtensions, MathCache) {
     let cache = MathCache::new(preview);
     let diagrams = DiagramCache::new(preview);
     // The full set, for the content of `<details>` and aligned sections.
@@ -110,7 +110,7 @@ pub fn markdown_extensions(
             env: env.clone(),
         }),
     );
-    extensions
+    (extensions, cache)
 }
 
 // -------------------------------------------------------------------------
@@ -311,7 +311,7 @@ type MathKey = (String, MathStyle, u32, u32);
 /// color. Rendering runs on a background thread; the preview is asked to
 /// lay out again once a formula is ready.
 #[derive(Clone)]
-struct MathCache {
+pub(crate) struct MathCache {
     entries: Arc<Mutex<HashMap<MathKey, MathEntry>>>,
     preview: WeakEntity<TextViewState>,
 }
@@ -398,12 +398,131 @@ impl MathCache {
     }
 }
 
-fn math_image(math: &PreparedMath) -> gpui_kit::Img {
+fn math_image_sized(math: &PreparedMath, width: f32, height: f32) -> gpui_kit::Img {
     img(math.image.clone())
         .object_fit(ObjectFit::Contain)
         .flex_shrink_0()
-        .w(px(math.width))
-        .h(px(math.height))
+        .w(px(width))
+        .h(px(height))
+}
+
+/// Scale a rendered formula down proportionally when it exceeds `max_width`,
+/// never shrinking below `min_scale` so ultra-wide equations remain readable
+/// (falling back to horizontal scrolling in block mode).
+pub(crate) fn fit_math_size(
+    width: f32,
+    height: f32,
+    baseline: f32,
+    max_width: f32,
+    min_scale: f32,
+) -> (f32, f32, f32) {
+    if max_width <= 0. || width <= max_width || width <= 0. {
+        return (width, height, baseline);
+    }
+    let scale = (max_width / width).clamp(min_scale, 1.);
+    let h = (height * scale).ceil().max(1.);
+    (
+        (width * scale).ceil().max(1.),
+        h,
+        (baseline * scale).clamp(0., h),
+    )
+}
+
+/// Floating rendered formula preview shown beneath an expanded formula while
+/// editing it in Live Preview (styled like Typora's math preview popover).
+pub(crate) fn render_math_preview_popover(
+    tex: &str,
+    style: MathStyle,
+    cache: &MathCache,
+    font_size: f32,
+    max_width: f32,
+    cx: &mut App,
+) -> AnyElement {
+    let formula = Formula {
+        tex: tex.to_string(),
+        style,
+    };
+    let scale = match style {
+        MathStyle::Display => DISPLAY_MATH_SCALE,
+        MathStyle::Inline => INLINE_MATH_SCALE,
+    };
+    let render_size = (font_size * scale).round().max(12.);
+    let dark = cx.theme().mode.is_dark();
+    let (bg, border, text_color) = if dark {
+        (
+            Hsla::from(rgb(0x27272a)),
+            Hsla::from(rgb(0x3f3f46)),
+            Hsla::from(rgb(0xf4f4f5)),
+        )
+    } else {
+        (
+            Hsla::from(rgb(0x18181b)),
+            Hsla::from(rgb(0x27272a)),
+            Hsla::from(rgb(0xffffff)),
+        )
+    };
+    let content_max_w = (max_width - 32.).max(160.);
+    let body = match cache.get(&formula, render_size, text_color, cx) {
+        Lookup::Ready(math) => {
+            let (w, h, _) =
+                fit_math_size(math.width, math.height, math.baseline, content_max_w, 0.55);
+            if w <= content_max_w {
+                math_image_sized(&math, w, h).into_any_element()
+            } else {
+                div()
+                    .id("math-popover-scroll")
+                    .max_w(px(content_max_w))
+                    .overflow_x_scroll()
+                    .child(math_image_sized(&math, w, h))
+                    .into_any_element()
+            }
+        }
+        Lookup::Waiting => div()
+            .text_xs()
+            .text_color(text_color.opacity(0.65))
+            .child("…")
+            .into_any_element(),
+        Lookup::Failed(error) => div()
+            .max_w(px(content_max_w))
+            .text_xs()
+            .text_color(Hsla::from(rgb(0xfca5a5)))
+            .child(error)
+            .into_any_element(),
+    };
+    v_flex()
+        .items_center()
+        .child(
+            // Small upward pointer caret at the top edge of the preview box.
+            gpui_kit::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let mut path = gpui_kit::PathBuilder::fill();
+                    let mid_x = bounds.center().x;
+                    path.move_to(gpui_kit::point(mid_x, bounds.top()));
+                    path.line_to(gpui_kit::point(bounds.right(), bounds.bottom()));
+                    path.line_to(gpui_kit::point(bounds.left(), bounds.bottom()));
+                    path.close();
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, bg);
+                    }
+                },
+            )
+            .w(px(12.))
+            .h(px(6.))
+            .mb(px(-1.)),
+        )
+        .child(
+            div()
+                .px_4()
+                .py_2p5()
+                .rounded_md()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .shadow_lg()
+                .child(body),
+        )
+        .into_any_element()
 }
 
 /// The formula's source, shown while it renders or when it cannot.
@@ -412,6 +531,12 @@ fn math_source(tex: &str, color: Hsla, cx: &App) -> gpui_kit::Div {
         .font_family(cx.theme().mono_font_family.clone())
         .text_color(color)
         .child(tex.trim().to_string())
+}
+
+/// Whether `source` uses display-math double-dollar delimiters (`$$…$$`).
+pub(crate) fn is_double_dollar(source: &str) -> bool {
+    let trimmed = source.trim();
+    trimmed.len() >= 4 && trimmed.starts_with("$$") && trimmed.ends_with("$$")
 }
 
 /// Display math: `$$` fences, or a paragraph that is only `$$ … $$`.
@@ -455,35 +580,50 @@ impl MarkdownPlugin for BlockMathPlugin {
         let font_size = (font_size * DISPLAY_MATH_SCALE).round();
         let foreground = cx.theme().foreground;
 
-        let content = match self.cache.get(formula, font_size, foreground, cx) {
-            Lookup::Ready(math) => math_image(&math).into_any_element(),
-            Lookup::Waiting => {
-                math_source(&formula.tex, cx.theme().muted_foreground, cx).into_any_element()
-            }
-            Lookup::Failed(error) => v_flex()
-                .items_center()
-                .gap_1()
-                .child(math_source(&formula.tex, cx.theme().danger, cx))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(error),
+        let max_width = (crate::html_inline::column_width() - 8.).max(120.);
+        let (content, overflow) = match self.cache.get(formula, font_size, foreground, cx) {
+            Lookup::Ready(math) => {
+                let (w, h, _) =
+                    fit_math_size(math.width, math.height, math.baseline, max_width, 0.6);
+                (
+                    math_image_sized(&math, w, h).into_any_element(),
+                    w > max_width,
                 )
-                .into_any_element(),
+            }
+            Lookup::Waiting => (
+                math_source(&formula.tex, cx.theme().muted_foreground, cx).into_any_element(),
+                false,
+            ),
+            Lookup::Failed(error) => (
+                v_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(math_source(&formula.tex, cx.theme().danger, cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(error),
+                    )
+                    .into_any_element(),
+                false,
+            ),
         };
 
-        div()
+        let container = div()
             .id(SharedString::from(format!(
                 "math-{}",
                 content_hash(&formula.tex)
             )))
             .w_full()
-            .flex()
-            .justify_center()
-            .py_1()
-            .overflow_x_scroll()
-            .child(content)
+            .py_1();
+        if overflow {
+            // Left-aligned when scrolling horizontally so the left edge of a
+            // wide equation is never clipped by flexbox centering.
+            container.overflow_x_scroll().child(content)
+        } else {
+            container.flex().justify_center().child(content)
+        }
     }
 }
 
@@ -512,12 +652,18 @@ impl MarkdownPlugin for InlineMathPlugin {
             return None;
         };
         let end = node.position()?.end.offset;
+        let source = cx.node_source(node).unwrap_or(&math.value);
+        let display = is_double_dollar(source);
         let following = cx.source().get(end..).and_then(|rest| rest.chars().next());
-        if !is_inline_math(&math.value, following) {
+        if !display && !is_inline_math(&math.value, following) {
             return None;
         }
-        let source = cx.node_source(node).unwrap_or(&math.value);
-        Some(formula_node(&math.value, MathStyle::Inline, source))
+        let style = if display {
+            MathStyle::Display
+        } else {
+            MathStyle::Inline
+        };
+        Some(formula_node(&math.value, style, source))
     }
 
     fn render_inline(
@@ -528,12 +674,21 @@ impl MarkdownPlugin for InlineMathPlugin {
         cx: &mut App,
     ) -> Option<InlineElement> {
         let formula = node.data::<Formula>()?;
-        let font_size = (f32::from(context.font_size()) * INLINE_MATH_SCALE).round();
+        let scale = match formula.style {
+            MathStyle::Display => DISPLAY_MATH_SCALE,
+            MathStyle::Inline => INLINE_MATH_SCALE,
+        };
+        let font_size = (f32::from(context.font_size()) * scale).round();
         let color = context.text_style().color;
         let lookup = self.cache.get(formula, font_size, color, cx);
         match lookup {
             Lookup::Ready(math) => {
-                Some(InlineElement::new(math_image(&math)).with_baseline(px(math.baseline)))
+                // Keep long inline/embedded display formulas within the reading
+                // column so neither edge is clipped.
+                let max_width = (crate::html_inline::column_width() - 16.).max(120.);
+                let (w, h, baseline) =
+                    fit_math_size(math.width, math.height, math.baseline, max_width, 0.45);
+                Some(InlineElement::new(math_image_sized(&math, w, h)).with_baseline(px(baseline)))
             }
             // The preview shows the node's text until the formula is ready.
             Lookup::Waiting | Lookup::Failed(_) => None,
@@ -838,6 +993,11 @@ mod tests {
         assert!(!is_inline_math("x", Some('0')));
         assert_eq!(display_math_source("$$ a + b $$"), Some("a + b"));
         assert_eq!(display_math_source("$$ $$"), None);
+        assert!(is_double_dollar("$$a + b$$"));
+        assert!(!is_double_dollar("$a + b$"));
+        let (w, h, b) = fit_math_size(1000., 40., 20., 500., 0.45);
+        assert_eq!((w, h, b), (500., 20., 10.));
+        assert_eq!(fit_math_size(200., 40., 20., 500., 0.45), (200., 40., 20.));
     }
 
     #[test]

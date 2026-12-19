@@ -15,11 +15,12 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, UTF16Selection, Window,
+    Anchor, AnyElement, App, Bounds, ClipboardItem, Context, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, HighlightStyle, Hsla, InspectorElementId, InteractiveElement as _,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Point, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, UTF16Selection, Window, anchored,
     base::{
         actions::{SelectDown, SelectLeft, SelectRight, SelectUp},
         text::editor_host::{
@@ -41,7 +42,7 @@ use gpui_kit::{
         text::MarkdownExtensions,
         tooltip::Tooltip,
     },
-    div, fill, point, px, size,
+    deferred, div, fill, point, px, rgb, size,
 };
 use markdown::mdast::AlignKind;
 
@@ -72,6 +73,8 @@ pub enum Frame {
     Heading { level: u8, before: Neighbor },
     /// A code block, fences and all.
     Code,
+    /// A display math block (`$$…$$`), highlighted with the block-math color.
+    Math,
     /// A table; the text is one of its cells.
     Table(TableModel),
 }
@@ -154,6 +157,9 @@ pub struct LiveEditor {
     /// Preview extensions used to render untouched inline math SVGs inside
     /// the active paragraph and unedited table cells.
     extensions: Option<Arc<MarkdownExtensions>>,
+    /// Shared formula cache used for the floating preview popover beneath the
+    /// expanded formula being edited.
+    math_cache: Option<crate::preview_ext::MathCache>,
     /// The other paragraphs of the list or quote being edited, drawn the
     /// same way, by where they start in the document: where they were laid
     /// out and how they map, for clicks on them.
@@ -206,6 +212,7 @@ impl LiveEditor {
             bounds: None,
             generation: 0,
             extensions: None,
+            math_cache: None,
             companions: HashMap::new(),
             object_companions: HashMap::new(),
             concealed: false,
@@ -223,6 +230,22 @@ impl LiveEditor {
     /// formulas and unedited table cells stay rendered as SVGs.
     pub fn set_extensions(&mut self, extensions: MarkdownExtensions) {
         self.extensions = Some(Arc::new(extensions));
+    }
+
+    pub fn set_math_cache(&mut self, cache: crate::preview_ext::MathCache) {
+        self.math_cache = Some(cache);
+    }
+
+    /// Clear any in-progress mouse drag or table cell anchor when a click
+    /// lands outside the editor.
+    pub fn clear_mouse_state(&mut self) {
+        self.selecting = false;
+        self.cell_anchor = None;
+        self.cell_head = None;
+    }
+
+    pub fn end_selecting(&mut self) {
+        self.selecting = false;
     }
 
     pub fn generation(&self) -> u64 {
@@ -1006,6 +1029,9 @@ impl LiveEditor {
         // another one is edited there, and a drag from it selects cells.
         let mut offset = None;
         if let Frame::Table(model) = &self.frame
+            && self
+                .bounds
+                .is_some_and(|bounds| bounds.contains(&event.position))
             && let Some((cell, at)) = self.cell_at(event.position)
         {
             self.cell_anchor = Some(cell);
@@ -1127,14 +1153,22 @@ impl LiveEditor {
     }
 }
 
+/// The user's configured inline-math and block-math highlight colors.
+pub(crate) fn math_colors(cx: &App) -> (Hsla, Hsla) {
+    let syntax = &crate::themes::AppSettings::get(cx).syntax_colors;
+    let inline_hex = crate::settings::parse_hex_color(&syntax.inline_math).unwrap_or(0x7C3AED);
+    let block_hex = crate::settings::parse_hex_color(&syntax.block_math).unwrap_or(0x0284C7);
+    (Hsla::from(rgb(inline_hex)), Hsla::from(rgb(block_hex)))
+}
+
 /// The marks GPUI Kit formats `style` with.
-fn text_mark(style: &Style, highlight: Hsla) -> TextMark {
+fn text_mark(style: &Style, highlight: Hsla, math_colors: (Hsla, Hsla)) -> TextMark {
     let mut mark = TextMark {
         bold: style.bold,
         italic: style.italic,
         strikethrough: style.strike,
         underline: style.underline,
-        code: style.code,
+        code: style.code || style.inline_math || style.block_math,
         ..TextMark::default()
     };
     if style.link {
@@ -1143,7 +1177,11 @@ fn text_mark(style: &Style, highlight: Hsla) -> TextMark {
             ..LinkMark::default()
         });
     }
-    if style.mark {
+    if style.block_math {
+        mark.highlight = Some(math_colors.1.opacity(0.22));
+    } else if style.inline_math {
+        mark.highlight = Some(math_colors.0.opacity(0.18));
+    } else if style.mark {
         mark.highlight = Some(highlight);
     }
     mark
@@ -1152,14 +1190,19 @@ fn text_mark(style: &Style, highlight: Hsla) -> TextMark {
 /// The text drawn, as a paragraph for GPUI Kit to lay out under `key`.
 /// Inline math formulas concealed as `U+FFFC` become atomic `InlineNode::custom`
 /// objects so untouched formulas stay rendered as SVGs.
-pub fn paragraph(display: &Display, key: u64, highlight: Hsla) -> Paragraph {
+pub fn paragraph(
+    display: &Display,
+    key: u64,
+    highlight: Hsla,
+    math_colors: (Hsla, Hsla),
+) -> Paragraph {
     let mut paragraph = Paragraph::default();
     if display.atoms.is_empty() {
         let marks = display
             .styles
             .iter()
             .filter_map(|(range, style)| {
-                let mark = text_mark(style, highlight);
+                let mark = text_mark(style, highlight, math_colors);
                 (mark != TextMark::default()).then(|| (range.clone(), mark))
             })
             .collect();
@@ -1175,6 +1218,7 @@ pub fn paragraph(display: &Display, key: u64, highlight: Hsla) -> Paragraph {
                 at..atom.range.start,
                 &display.styles,
                 highlight,
+                math_colors,
             );
         }
         paragraph.push(InlineNode::custom(crate::preview_ext::inline_math_node(
@@ -1190,6 +1234,7 @@ pub fn paragraph(display: &Display, key: u64, highlight: Hsla) -> Paragraph {
             at..display.text.len(),
             &display.styles,
             highlight,
+            math_colors,
         );
     }
     paragraph.with_leaf_key(key)
@@ -1201,6 +1246,7 @@ fn push_text_run(
     span: Range<usize>,
     styles: &[(Range<usize>, Style)],
     highlight: Hsla,
+    math_colors: (Hsla, Hsla),
 ) {
     let marks = styles
         .iter()
@@ -1210,7 +1256,7 @@ fn push_text_run(
             if start >= end {
                 return None;
             }
-            let mark = text_mark(style, highlight);
+            let mark = text_mark(style, highlight, math_colors);
             (mark != TextMark::default()).then(|| (start - span.start..end - span.start, mark))
         })
         .collect();
@@ -1300,6 +1346,7 @@ fn table_with(
     model: &TableModel,
     active: Option<&Paragraph>,
     highlight: Hsla,
+    math_colors: (Hsla, Hsla),
 ) -> (BlockNode, Vec<Cell>) {
     let mut rows = Vec::with_capacity(model.rows.len());
     let mut leaves = Vec::new();
@@ -1313,7 +1360,7 @@ fn table_with(
             let analysis = live_inline::analyze(&cell.text, Mode::Prose);
             let shown = Display::new(&cell.text, &analysis, None);
             let key = cell_leaf(row_ix, col);
-            cells.push(paragraph(&shown, key, highlight));
+            cells.push(paragraph(&shown, key, highlight, math_colors));
             leaves.push(Cell {
                 key,
                 row: row_ix,
@@ -1329,8 +1376,62 @@ fn table_with(
 }
 
 /// The table `model`, with no cell being edited, as the editor draws it.
-pub fn table(model: &TableModel, highlight: Hsla) -> BlockNode {
-    table_with(model, None, highlight).0
+pub fn table(model: &TableModel, highlight: Hsla, math_colors: (Hsla, Hsla)) -> BlockNode {
+    table_with(model, None, highlight, math_colors).0
+}
+
+impl LiveEditor {
+    /// The formula currently expanded under the caret, if any: its source
+    /// byte range inside `self.text`, its TeX body, and its layout style.
+    fn active_formula(&self) -> Option<(Range<usize>, String, crate::math::MathStyle)> {
+        if matches!(self.frame, Frame::Math) {
+            let trimmed = self.text.trim();
+            let body = trimmed
+                .strip_prefix("$$")
+                .and_then(|rest| rest.strip_suffix("$$"))
+                .map(str::trim)
+                .unwrap_or(trimmed);
+            return (!body.is_empty()).then(|| {
+                (
+                    0..self.text.len(),
+                    body.to_string(),
+                    crate::math::MathStyle::Display,
+                )
+            });
+        }
+        let atom = self.analysis.atoms.iter().find(|atom| {
+            self.selection.start <= atom.range.end && self.selection.end >= atom.range.start
+        })?;
+        let style = if atom.display {
+            crate::math::MathStyle::Display
+        } else {
+            crate::math::MathStyle::Inline
+        };
+        Some((atom.range.clone(), atom.tex.clone(), style))
+    }
+
+    /// Window anchor point (top center) for the floating rendered formula
+    /// preview directly below the expanded formula.
+    fn formula_anchor(&self, range: &Range<usize>) -> Option<Point<Pixels>> {
+        if matches!(self.frame, Frame::Math) {
+            let bounds = self.bounds?;
+            return Some(point(bounds.center().x, bounds.bottom() + px(4.)));
+        }
+        let (geometry, display) = self.drawn.as_ref()?;
+        let start = display.to_display(range.start);
+        let end = display.to_display(range.end);
+        let left = geometry.position_for_index(start);
+        let right = geometry.position_for_index(end);
+        let line_height = geometry.line_height();
+        let (min_x, max_x) = if (left.y - right.y).abs() < line_height * 0.5 {
+            (left.x.min(right.x), left.x.max(right.x))
+        } else {
+            let bounds = geometry.bounds();
+            (bounds.left(), bounds.right())
+        };
+        let bottom_y = left.y.max(right.y) + line_height;
+        Some(point((min_x + max_x) / 2., bottom_y + px(4.)))
+    }
 }
 
 impl Render for LiveEditor {
@@ -1342,10 +1443,56 @@ impl Render for LiveEditor {
             self.display()
         };
         let theme = cx.theme();
-        let (selection_color, caret_color) = (theme.selection, theme.caret);
+        let (selection_color, caret_color, muted_fg) =
+            (theme.selection, theme.caret, theme.muted_foreground);
         let highlight = theme.warning.opacity(0.3);
-        let render = render_context_with(window, cx, self.extensions.as_deref());
-        let text = paragraph(&display, ACTIVE_LEAF, highlight);
+        let colors = math_colors(cx);
+        let is_math_block = matches!(self.frame, Frame::Math);
+        let mut render = render_context_with(window, cx, self.extensions.as_deref());
+        if is_math_block {
+            let block_color = colors.1;
+            render = render.with_code_block_highlighter(move |code_block| {
+                let code = code_block.code();
+                let mut spans = Vec::new();
+                let len = code.len();
+                let open = if code.starts_with("$$") { 2 } else { 0 };
+                let close_start = if code.len() >= open + 2 && code.ends_with("$$") {
+                    len - 2
+                } else {
+                    len
+                };
+                if open > 0 {
+                    spans.push((
+                        0..open,
+                        HighlightStyle {
+                            color: Some(muted_fg),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                if close_start > open {
+                    spans.push((
+                        open..close_start,
+                        HighlightStyle {
+                            color: Some(block_color),
+                            background_color: Some(block_color.opacity(0.08)),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                if close_start < len {
+                    spans.push((
+                        close_start..len,
+                        HighlightStyle {
+                            color: Some(muted_fg),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                spans
+            });
+        }
+        let text = paragraph(&display, ACTIVE_LEAF, highlight, colors);
         self.cells.clear();
         let (block, before) = match &self.frame {
             Frame::Text => (BlockNode::Paragraph(text), Neighbor::None),
@@ -1364,8 +1511,15 @@ impl Render for LiveEditor {
                 ),
                 Neighbor::None,
             ),
+            Frame::Math => (
+                BlockNode::CodeBlock(
+                    CodeBlock::from_code(display.text.clone(), Some("math"))
+                        .with_leaf_key(ACTIVE_LEAF),
+                ),
+                Neighbor::None,
+            ),
             Frame::Table(model) => {
-                let (table, cells) = table_with(model, Some(&text), highlight);
+                let (table, cells) = table_with(model, Some(&text), highlight, colors);
                 self.cells = cells;
                 (table, Neighbor::None)
             }
@@ -1392,6 +1546,30 @@ impl Render for LiveEditor {
         } else {
             probe.into_any_element()
         };
+
+        let popover = (focused)
+            .then(|| {
+                let (range, tex, style) = self.active_formula()?;
+                let anchor = self.formula_anchor(&range)?;
+                let cache = self.math_cache.clone()?;
+                let font_size =
+                    f32::from(window.text_style().font_size.to_pixels(window.rem_size()));
+                let max_width = crate::html_inline::column_width().max(200.);
+                let preview = crate::preview_ext::render_math_preview_popover(
+                    &tex, style, &cache, font_size, max_width, cx,
+                );
+                Some(
+                    deferred(
+                        anchored()
+                            .position(anchor)
+                            .anchor(Anchor::TopCenter)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(preview),
+                    )
+                    .with_priority(10),
+                )
+            })
+            .flatten();
 
         let editor = div()
             .id("live-editor")
@@ -1437,7 +1615,8 @@ impl Render for LiveEditor {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-            .child(content);
+            .child(content)
+            .children(popover);
         if table {
             editor
                 .context_menu(|menu, _, _| {

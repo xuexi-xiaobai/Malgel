@@ -22,6 +22,7 @@ mod diagram_viewer;
 mod document;
 mod document_view;
 mod docx;
+mod editor_highlight;
 mod export;
 mod file_tree;
 mod format;

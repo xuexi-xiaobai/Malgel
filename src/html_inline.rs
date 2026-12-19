@@ -56,7 +56,7 @@ pub fn set_column_width(width: f32) {
     COLUMN_WIDTH.store(width.to_bits(), Ordering::Relaxed);
 }
 
-fn column_width() -> f32 {
+pub(crate) fn column_width() -> f32 {
     match f32::from_bits(COLUMN_WIDTH.load(Ordering::Relaxed)) {
         width if width > 0. => width,
         _ => 640.,

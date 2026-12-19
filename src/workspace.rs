@@ -25,7 +25,7 @@ use gpui_kit::{
         command::{Command, CommandItem, CommandState},
         dialog::DialogFooter,
         h_flex,
-        input::Escape,
+        input::{Escape, Input, InputState},
         link::Link,
         menu::AppMenuBar,
         menu::{DropdownMenu as _, PopupMenuItem},
@@ -39,7 +39,7 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px, rems,
+    px, rems, rgb,
 };
 
 use crate::{
@@ -1906,8 +1906,11 @@ pub fn open_settings(window: &mut Window, cx: &mut App) {
                 .text_color(cx.theme().muted_foreground)
                 .child(title)
         };
-        dialog.title(tr!("settings.title")).w(px(560.)).child(
+        dialog.title(tr!("settings.title")).w(px(580.)).child(
             v_flex()
+                .max_h(px(580.))
+                .pr_2()
+                .overflow_y_scrollbar()
                 .child(section(tr!("settings.section.workspace")))
                 .child(language_row(settings.language.clone(), cx))
                 .child(row(
@@ -1975,6 +1978,8 @@ pub fn open_settings(window: &mut Window, cx: &mut App) {
                     |settings, on| settings.line_numbers = on,
                     cx,
                 ))
+                .child(section(tr!("settings.section.syntax")))
+                .child(syntax_colors_section(&settings.syntax_colors, cx))
                 .child(section(tr!("settings.section.links")))
                 .child(
                     h_flex()
@@ -2044,6 +2049,307 @@ pub fn open_settings(window: &mut Window, cx: &mut App) {
                     cx,
                 )),
         )
+    });
+}
+
+/// The settings section for toggling and customizing Markdown syntax colors.
+fn syntax_colors_section(colors: &crate::settings::SyntaxColors, cx: &App) -> impl IntoElement {
+    const PALETTE: &[(&str, &str)] = &[
+        ("Orange Red", "#C2410C"),
+        ("Amber", "#B45309"),
+        ("Gold", "#CA8A04"),
+        ("Green", "#15803D"),
+        ("Emerald", "#059669"),
+        ("Teal", "#0F766E"),
+        ("Cyan", "#0E7490"),
+        ("Sky Blue", "#0284C7"),
+        ("Blue", "#1D4ED8"),
+        ("Indigo", "#4338CA"),
+        ("Violet", "#6D28D9"),
+        ("Purple", "#7C3AED"),
+        ("Rose", "#BE123C"),
+        ("Slate", "#475569"),
+    ];
+    let color_picker = |id: &'static str,
+                        label: SharedString,
+                        current_hex: String,
+                        set: fn(&mut crate::settings::SyntaxColors, String),
+                        cx: &App| {
+        let parsed = crate::settings::parse_hex_color(&current_hex).unwrap_or(0x64748B);
+        let swatch = gpui_kit::Hsla::from(rgb(parsed));
+        let label_for_dialog = label.clone();
+        let current_for_dialog = current_hex.clone();
+        let current_for_menu = current_hex.clone();
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .py_1()
+            .px_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .justify_between()
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(12.))
+                            .rounded_full()
+                            .bg(swatch)
+                            .border_1()
+                            .border_color(cx.theme().border),
+                    )
+                    .child(div().text_xs().truncate().child(label)),
+            )
+            .child(
+                Button::new(id)
+                    .label(SharedString::from(current_hex.clone()))
+                    .xsmall()
+                    .outline()
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        let mut menu = menu;
+                        for (name, hex) in PALETTE {
+                            let hex_owned = (*hex).to_string();
+                            let checked = current_for_menu.eq_ignore_ascii_case(hex);
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("{name}  {hex}"))
+                                    .checked(checked)
+                                    .on_click(move |_, _, cx| {
+                                        let value = hex_owned.clone();
+                                        AppSettings::update(cx, |settings| {
+                                            set(&mut settings.syntax_colors, value);
+                                        });
+                                    }),
+                            );
+                        }
+                        let label_clone = label_for_dialog.clone();
+                        let initial_hex = current_for_dialog.clone();
+                        menu.separator().item(
+                            PopupMenuItem::new(tr!("settings.syntax.custom")).on_click(
+                                move |_, window, cx| {
+                                    open_custom_color_dialog(
+                                        label_clone.clone(),
+                                        initial_hex.clone(),
+                                        set,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ),
+                        )
+                    }),
+            )
+    };
+
+    let items: [(
+        &'static str,
+        SharedString,
+        String,
+        fn(&mut crate::settings::SyntaxColors, String),
+    ); 12] = [
+        (
+            "syntax-h1",
+            tr!("settings.syntax.h1"),
+            colors.h1.clone(),
+            |c, v| c.h1 = v,
+        ),
+        (
+            "syntax-h2",
+            tr!("settings.syntax.h2"),
+            colors.h2.clone(),
+            |c, v| c.h2 = v,
+        ),
+        (
+            "syntax-h3",
+            tr!("settings.syntax.h3"),
+            colors.h3.clone(),
+            |c, v| c.h3 = v,
+        ),
+        (
+            "syntax-h4",
+            tr!("settings.syntax.h4"),
+            colors.h4.clone(),
+            |c, v| c.h4 = v,
+        ),
+        (
+            "syntax-h5",
+            tr!("settings.syntax.h5"),
+            colors.h5.clone(),
+            |c, v| c.h5 = v,
+        ),
+        (
+            "syntax-h6",
+            tr!("settings.syntax.h6"),
+            colors.h6.clone(),
+            |c, v| c.h6 = v,
+        ),
+        (
+            "syntax-inline-math",
+            tr!("settings.syntax.inline_math"),
+            colors.inline_math.clone(),
+            |c, v| c.inline_math = v,
+        ),
+        (
+            "syntax-block-math",
+            tr!("settings.syntax.block_math"),
+            colors.block_math.clone(),
+            |c, v| c.block_math = v,
+        ),
+        (
+            "syntax-bold",
+            tr!("settings.syntax.bold"),
+            colors.bold.clone(),
+            |c, v| c.bold = v,
+        ),
+        (
+            "syntax-italic",
+            tr!("settings.syntax.italic"),
+            colors.italic.clone(),
+            |c, v| c.italic = v,
+        ),
+        (
+            "syntax-inline-code",
+            tr!("settings.syntax.inline_code"),
+            colors.inline_code.clone(),
+            |c, v| c.inline_code = v,
+        ),
+        (
+            "syntax-code-block",
+            tr!("settings.syntax.code_block"),
+            colors.code_block.clone(),
+            |c, v| c.code_block = v,
+        ),
+    ];
+
+    let mut grid = v_flex().gap_1p5().pt_1();
+    for pair in items.chunks(2) {
+        let mut row = h_flex().gap_2();
+        for (id, label, value, setter) in pair {
+            row = row.child(color_picker(id, label.clone(), value.clone(), *setter, cx));
+        }
+        grid = grid.child(row);
+    }
+
+    v_flex()
+        .gap_1()
+        .pb_2()
+        .child(
+            h_flex()
+                .gap_4()
+                .py_2()
+                .justify_between()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(tr!("settings.syntax.title")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr!("settings.syntax.description")),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_none()
+                        .child(
+                            Button::new("syntax-reset")
+                                .label(tr!("settings.syntax.reset"))
+                                .xsmall()
+                                .outline()
+                                .on_click(|_, _, cx| {
+                                    AppSettings::update(cx, |settings| {
+                                        let enabled = settings.syntax_colors.enabled;
+                                        settings.syntax_colors = crate::settings::SyntaxColors {
+                                            enabled,
+                                            ..Default::default()
+                                        };
+                                    });
+                                }),
+                        )
+                        .child(
+                            Switch::new("syntax-enabled")
+                                .checked(colors.enabled)
+                                .on_click(|checked, _, cx| {
+                                    let on = *checked;
+                                    AppSettings::update(cx, |settings| {
+                                        settings.syntax_colors.enabled = on;
+                                    });
+                                }),
+                        ),
+                ),
+        )
+        .when(colors.enabled, |this| this.child(grid))
+}
+
+/// Opens a small dialog allowing the user to type any `#RRGGBB` hex color.
+fn open_custom_color_dialog(
+    label: SharedString,
+    initial_hex: String,
+    set: fn(&mut crate::settings::SyntaxColors, String),
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(initial_hex));
+    let input_for_ok = input.clone();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let input_view = input.clone();
+        let input_ok = input_for_ok.clone();
+        dialog
+            .title(tr!("settings.syntax.custom_title", name = label.as_ref()))
+            .w(px(360.))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr!("settings.syntax.custom_hint")),
+                    )
+                    .child(Input::new(&input_view)),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("custom-color-cancel")
+                            .label(tr!("button.cancel"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("custom-color-ok")
+                            .label(tr!("button.ok"))
+                            .primary()
+                            .on_click(move |_, window, cx| {
+                                let raw = input_ok.read(cx).value().to_string();
+                                if let Some(normalized) = crate::settings::normalize_hex_color(&raw)
+                                {
+                                    AppSettings::update(cx, |settings| {
+                                        set(&mut settings.syntax_colors, normalized);
+                                    });
+                                    window.close_dialog(cx);
+                                } else {
+                                    window.push_notification(
+                                        Notification::error(tr!("settings.syntax.invalid_hex")),
+                                        cx,
+                                    );
+                                }
+                            }),
+                    ),
+            )
     });
 }
 

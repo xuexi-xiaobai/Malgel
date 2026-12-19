@@ -159,6 +159,7 @@ pub struct Analysis {
     pub stats: Stats,
     pub blocks: BlockIndex,
     pub outline: Vec<Heading>,
+    pub syntax_spans: Vec<crate::editor_highlight::SyntaxSpan>,
     pub content_hash: u64,
 }
 
@@ -192,6 +193,7 @@ impl Analysis {
             stats,
             blocks: BlockIndex::new(starts, stats.lines),
             outline,
+            syntax_spans: crate::editor_highlight::scan(source),
             content_hash: content_hash(source),
         }
     }

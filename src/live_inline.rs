@@ -34,6 +34,8 @@ pub struct Style {
     pub code: bool,
     pub link: bool,
     pub mark: bool,
+    pub inline_math: bool,
+    pub block_math: bool,
     /// Markdown syntax: shown because the caret is at it, or text that is
     /// only drawn as written here (an image, a footnote reference).
     pub syntax: bool,
@@ -48,6 +50,8 @@ impl Style {
         self.code |= other.code;
         self.link |= other.link;
         self.mark |= other.mark;
+        self.inline_math |= other.inline_math;
+        self.block_math |= other.block_math;
         self.syntax |= other.syntax;
     }
 
@@ -75,6 +79,20 @@ impl Style {
     fn code() -> Self {
         Self {
             code: true,
+            ..Self::default()
+        }
+    }
+
+    fn inline_math() -> Self {
+        Self {
+            inline_math: true,
+            ..Self::default()
+        }
+    }
+
+    fn block_math() -> Self {
+        Self {
+            block_math: true,
             ..Self::default()
         }
     }
@@ -112,6 +130,8 @@ pub struct MathAtom {
     pub range: Range<usize>,
     pub tex: String,
     pub source: String,
+    /// True for double-dollar `$$…$$` formulas embedded in a paragraph.
+    pub display: bool,
 }
 
 /// An inline math formula rendered as a single `U+FFFC` atom in [`Display`].
@@ -121,6 +141,7 @@ pub struct ShownAtom {
     pub range: Range<usize>,
     pub tex: String,
     pub source: String,
+    pub display: bool,
 }
 
 /// The formatting and marks of a piece of source.
@@ -202,6 +223,7 @@ pub fn analyze(source: &str, mode: Mode) -> Analysis {
                 range: unshield(atom.range, SHIELD.len())?,
                 tex: atom.tex,
                 source: atom.source,
+                display: atom.display,
             })
         })
         .collect();
@@ -314,13 +336,16 @@ fn inlines(children: &[Node], source: &str, out: &mut Analysis) {
             Node::Delete(node) => styled(&range, &node.children, Style::strike(), source, out),
             Node::InlineCode(_) => inline_code(source, &range, out),
             Node::InlineMath(math) => {
+                let raw = &source[range.clone()];
                 let following = source.get(range.end..).and_then(|rest| rest.chars().next());
-                if crate::preview_ext::is_inline_math(&math.value, following) {
+                let display = crate::preview_ext::is_double_dollar(raw);
+                if display || crate::preview_ext::is_inline_math(&math.value, following) {
                     out.objects = true;
                     out.atoms.push(MathAtom {
                         range: range.clone(),
                         tex: math.value.clone(),
-                        source: source[range.clone()].to_string(),
+                        source: raw.to_string(),
+                        display,
                     });
                     out.conceals.push(Conceal {
                         range: range.clone(),
@@ -566,6 +591,7 @@ impl Display {
                     range: shown_range.clone(),
                     tex: atom.tex.clone(),
                     source: atom.source.clone(),
+                    display: atom.display,
                 });
             }
             display.segments.push(Segment {
@@ -591,7 +617,12 @@ impl Display {
             }
             for atom in &analysis.atoms {
                 if touches(&atom.range, selection) {
-                    styles.push((atom.range.clone(), Style::code()));
+                    let style = if atom.display {
+                        Style::block_math()
+                    } else {
+                        Style::inline_math()
+                    };
+                    styles.push((atom.range.clone(), style));
                 }
             }
         }
@@ -883,8 +914,21 @@ mod tests {
             first_open
                 .styles
                 .iter()
-                .any(|(range, style)| *range == (2..7) && style.code)
+                .any(|(range, style)| *range == (2..7) && style.inline_math)
         );
+
+        // Double-dollar formulas embedded in a paragraph are marked as display math.
+        let embedded = "text ：$$a + b$$ tail";
+        let embedded_analysis = analyze(embedded, Mode::Prose);
+        assert_eq!(embedded_analysis.atoms.len(), 1);
+        assert!(embedded_analysis.atoms[0].display);
+        let at_embedded = embedded.find("a + b").unwrap();
+        let expanded = Display::new(
+            embedded,
+            &embedded_analysis,
+            Some(&(at_embedded..at_embedded)),
+        );
+        assert!(expanded.styles.iter().any(|(_, style)| style.block_math));
 
         // Prices stay plain text, never math atoms.
         let price = "costs $5 and $10";

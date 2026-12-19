@@ -45,7 +45,7 @@ use crate::{
     live_editor::{Hit, LiveEditor, LiveEditorEvent, Placement},
     preview_ext,
     session::{self, DiskStamp, Recovery},
-    settings::Layout,
+    settings::{Layout, SyntaxColors, parse_hex_color},
     smart_edit, spell,
     themes::AppSettings,
 };
@@ -157,6 +157,15 @@ pub struct DocumentView {
     focus_decorations: Option<TextDecorationCollection>,
     /// The paragraph left undimmed in focus mode.
     focus_block: Option<Range<usize>>,
+    /// Markdown syntax color decorations in the plain editor.
+    syntax_decorations: Option<TextDecorationCollection>,
+    /// Last `(revision, colors)` applied to `syntax_decorations`.
+    syntax_applied: Option<(usize, SyntaxColors)>,
+    /// Preview block briefly highlighted after jumping via Outline:
+    /// `(block_ix, token, opacity)`.
+    heading_flash: Option<(usize, u64, f32)>,
+    heading_flash_seq: u64,
+    heading_flash_task: Option<Task<()>>,
 
     scroll_driver: ScrollDriver,
     /// Editor scroll position the preview was last aligned with.
@@ -251,10 +260,11 @@ impl DocumentView {
 
         let preview_env = Arc::new(crate::html_block::PreviewEnv::default());
         let live_state = Arc::new(live::LiveState::default());
-        let markdown_extensions =
+        let (markdown_extensions, math_cache) =
             preview_ext::markdown_extensions(&preview, &preview_env, &live_state);
         live_editor.update(cx, |editor, _| {
             editor.set_extensions(markdown_extensions.clone());
+            editor.set_math_cache(math_cache);
         });
         let mut this = Self {
             editor,
@@ -289,6 +299,11 @@ impl DocumentView {
             last_cursor: 0,
             focus_decorations: None,
             focus_block: None,
+            syntax_decorations: None,
+            syntax_applied: None,
+            heading_flash: None,
+            heading_flash_seq: 0,
+            heading_flash_task: None,
             scroll_driver: ScrollDriver::Editor,
             synced_editor_scroll: None,
             synced_preview_scroll: None,
@@ -505,6 +520,7 @@ impl DocumentView {
                     this.discard_recovery();
                 }
                 this.schedule_spell_check(true, cx);
+                this.update_syntax_highlighting(cx);
                 this.sync_preview(true, cx);
                 cx.notify();
             });
@@ -596,6 +612,7 @@ impl DocumentView {
         self.schedule_spell_check(false, cx);
         self.focus_block = None;
         self.update_focus_dimming(cx);
+        self.update_syntax_highlighting(cx);
     }
 
     // ---------------------------------------------------------------------
@@ -789,6 +806,132 @@ impl DocumentView {
                     editor.create_decorations_collection(decorations, cx)
                 });
                 self.focus_decorations = Some(collection);
+            }
+        }
+    }
+
+    /// Apply user-configured Markdown syntax colors to the plain editor.
+    fn update_syntax_highlighting(&mut self, cx: &mut Context<Self>) {
+        let colors = AppSettings::get(cx).syntax_colors.clone();
+        if !colors.enabled {
+            if let Some(decorations) = self.syntax_decorations.take() {
+                decorations.clear(cx);
+            }
+            self.syntax_applied = None;
+            return;
+        }
+        let key = (self.revision, colors.clone());
+        if self.syntax_applied.as_ref() == Some(&key) {
+            return;
+        }
+        let color = |hex: &str, fallback: u32| {
+            gpui_kit::Hsla::from(gpui_kit::rgb(parse_hex_color(hex).unwrap_or(fallback)))
+        };
+        let defaults = SyntaxColors::default();
+        let h_colors = [
+            color(
+                &colors.h1,
+                parse_hex_color(&defaults.h1).unwrap_or(0xC2410C),
+            ),
+            color(
+                &colors.h2,
+                parse_hex_color(&defaults.h2).unwrap_or(0xB45309),
+            ),
+            color(
+                &colors.h3,
+                parse_hex_color(&defaults.h3).unwrap_or(0x15803D),
+            ),
+            color(
+                &colors.h4,
+                parse_hex_color(&defaults.h4).unwrap_or(0x0F766E),
+            ),
+            color(
+                &colors.h5,
+                parse_hex_color(&defaults.h5).unwrap_or(0x1D4ED8),
+            ),
+            color(
+                &colors.h6,
+                parse_hex_color(&defaults.h6).unwrap_or(0x6D28D9),
+            ),
+        ];
+        let inline_math = color(
+            &colors.inline_math,
+            parse_hex_color(&defaults.inline_math).unwrap_or(0x7C3AED),
+        );
+        let block_math = color(
+            &colors.block_math,
+            parse_hex_color(&defaults.block_math).unwrap_or(0x0284C7),
+        );
+        let bold = color(
+            &colors.bold,
+            parse_hex_color(&defaults.bold).unwrap_or(0xBE123C),
+        );
+        let italic = color(
+            &colors.italic,
+            parse_hex_color(&defaults.italic).unwrap_or(0x0D9488),
+        );
+        let inline_code = color(
+            &colors.inline_code,
+            parse_hex_color(&defaults.inline_code).unwrap_or(0x059669),
+        );
+        let code_block = color(
+            &colors.code_block,
+            parse_hex_color(&defaults.code_block).unwrap_or(0x475569),
+        );
+        let len = self.source.len();
+        let decorations: Vec<TextDecoration> = self
+            .analysis
+            .syntax_spans
+            .iter()
+            .filter(|span| span.range.end <= len && span.range.start < span.range.end)
+            .map(|span| {
+                let style = match span.kind {
+                    crate::editor_highlight::SyntaxKind::Heading(level) => HighlightStyle {
+                        color: Some(h_colors[usize::from(level.clamp(1, 6)) - 1]),
+                        font_weight: Some(gpui_kit::FontWeight::BOLD),
+                        ..HighlightStyle::default()
+                    },
+                    crate::editor_highlight::SyntaxKind::InlineMath => HighlightStyle {
+                        color: Some(inline_math),
+                        background_color: Some(inline_math.opacity(0.08)),
+                        ..HighlightStyle::default()
+                    },
+                    crate::editor_highlight::SyntaxKind::BlockMath => HighlightStyle {
+                        color: Some(block_math),
+                        background_color: Some(block_math.opacity(0.10)),
+                        ..HighlightStyle::default()
+                    },
+                    crate::editor_highlight::SyntaxKind::Bold => HighlightStyle {
+                        color: Some(bold),
+                        font_weight: Some(gpui_kit::FontWeight::BOLD),
+                        ..HighlightStyle::default()
+                    },
+                    crate::editor_highlight::SyntaxKind::Italic => HighlightStyle {
+                        color: Some(italic),
+                        font_style: Some(gpui_kit::FontStyle::Italic),
+                        ..HighlightStyle::default()
+                    },
+                    crate::editor_highlight::SyntaxKind::InlineCode => HighlightStyle {
+                        color: Some(inline_code),
+                        background_color: Some(inline_code.opacity(0.09)),
+                        ..HighlightStyle::default()
+                    },
+                    crate::editor_highlight::SyntaxKind::CodeBlock => HighlightStyle {
+                        color: Some(code_block),
+                        ..HighlightStyle::default()
+                    },
+                };
+                TextDecoration::new(span.range.clone(), style)
+            })
+            .collect();
+        self.syntax_applied = Some(key);
+        match &self.syntax_decorations {
+            Some(collection) => collection.set(decorations, cx),
+            None => {
+                let collection = self.editor.update(cx, |editor, cx| {
+                    editor.create_decorations_collection(decorations, cx)
+                });
+                self.syntax_decorations = Some(collection);
             }
         }
     }
@@ -1353,7 +1496,7 @@ impl DocumentView {
 
     /// A click in Live Preview's rendered text edits what was clicked, at
     /// the character clicked; links are followed instead.
-    fn live_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn live_click(&mut self, up_pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let press = self.live_press.take();
         if self.live_editable.is_none() {
             return;
@@ -1373,21 +1516,29 @@ impl DocumentView {
                 .update(cx, |editor, cx| editor.focus(window, cx));
             return;
         }
-        if let Some(range) = self.preview.read(cx).selected_source_range() {
-            if range.is_empty() {
-                self.preview
-                    .update(cx, |preview, cx| preview.clear_selection(cx));
-                self.live_open_at(range.start, window, cx);
-            }
-            // Otherwise text was selected, to copy.
-            return;
-        }
         let Some(press) = press else {
             return;
         };
         if self.live_editor.read(cx).contains(press) {
             // The editor handles its own clicks.
             return;
+        }
+        let drag_px = (up_pos.x - press.x).abs().max((up_pos.y - press.y).abs());
+        if let Some(range) = self.preview.read(cx).selected_source_range() {
+            if range.is_empty() {
+                self.preview
+                    .update(cx, |preview, cx| preview.clear_selection(cx));
+                self.live_open_at(range.start, window, cx);
+                return;
+            }
+            if drag_px > px(5.) {
+                // Intentional text drag selection, to copy.
+                return;
+            }
+            // Stale selection (e.g. from earlier click inside a table): clear
+            // it so a normal click always exits the previous block.
+            self.preview
+                .update(cx, |preview, cx| preview.clear_selection(cx));
         }
         // The block under the click, which the preview lists one to a row.
         let source = self.editor.read(cx).value().to_string();
@@ -1814,7 +1965,47 @@ impl DocumentView {
                 });
                 cx.notify();
             });
+            self.flash_heading_block(block, cx);
         }
+    }
+
+    /// Briefly highlight `block` in the preview after an Outline jump so the
+    /// user sees clearly where they landed in Split, Preview, and Live modes.
+    fn flash_heading_block(&mut self, block: usize, cx: &mut Context<Self>) {
+        self.heading_flash_seq = self.heading_flash_seq.wrapping_add(1);
+        let token = self.heading_flash_seq;
+        self.heading_flash = Some((block, token, 1.0));
+        cx.notify();
+        self.heading_flash_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(650))
+                .await;
+            const STEPS: usize = 12;
+            for step in 1..=STEPS {
+                let alpha = 1.0 - (step as f32 / STEPS as f32);
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.heading_flash.map(|(_, t, _)| t) != Some(token) {
+                            return false;
+                        }
+                        if step == STEPS {
+                            this.heading_flash = None;
+                            this.heading_flash_task = None;
+                        } else {
+                            this.heading_flash = Some((block, token, alpha));
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(85))
+                    .await;
+            }
+        }));
     }
 
     /// The outline entry the caret is in (the last heading above it).
@@ -2144,6 +2335,43 @@ impl DocumentView {
                     })
                     .on_link_click(crate::links::on_click),
             )
+            .when_some(self.heading_flash, |this, (block, _, alpha)| {
+                let list = self.preview.read(cx).list_state().clone();
+                let accent = cx.theme().primary;
+                this.child(
+                    gpui_kit::canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            let Some(row) = list.bounds_for_item(block) else {
+                                return;
+                            };
+                            let viewport = list.viewport_bounds();
+                            let top = row.top().max(viewport.top());
+                            let bottom = row.bottom().min(viewport.bottom());
+                            if bottom <= top {
+                                return;
+                            }
+                            let left = (viewport.left() + inset - px(10.)).max(viewport.left());
+                            let right = (viewport.right() - inset + px(10.)).min(viewport.right());
+                            let highlight = gpui_kit::Bounds::from_corners(
+                                point(left, top - px(2.)),
+                                point(right, bottom + px(2.)),
+                            );
+                            window.paint_quad(gpui_kit::fill(
+                                highlight,
+                                accent.opacity(0.16 * alpha),
+                            ));
+                            let bar = gpui_kit::Bounds::new(
+                                point(left, top - px(2.)),
+                                gpui_kit::size(px(3.), (bottom - top) + px(4.)),
+                            );
+                            window.paint_quad(gpui_kit::fill(bar, accent.opacity(0.85 * alpha)));
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
             .when(is_empty, |this| {
                 this.child(
                     v_flex()
@@ -2284,22 +2512,31 @@ impl DocumentView {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, _| {
-                    this.live_press = Some(event.position);
-                }),
-            )
-            .capture_any_mouse_up(cx.listener(|_, event: &MouseUpEvent, window, cx| {
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 if event.button != MouseButton::Left {
                     return;
                 }
+                if !this.live_editor.read(cx).contains(event.position) {
+                    this.live_editor
+                        .update(cx, |editor, _| editor.clear_mouse_state());
+                    this.live_press = Some(event.position);
+                } else {
+                    this.live_press = None;
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                if event.button != MouseButton::Left {
+                    return;
+                }
+                this.live_editor
+                    .update(cx, |editor, _| editor.end_selecting());
+                let up_pos = event.position;
                 // After the preview has placed its selection and noted any
                 // link clicked (which stops the event short of a listener
                 // here), but before the link is followed.
                 let document = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
-                    _ = document.update(cx, |this, cx| this.live_click(window, cx));
+                    _ = document.update(cx, |this, cx| this.live_click(up_pos, window, cx));
                 });
             }))
             .child(content)

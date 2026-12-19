@@ -49,6 +49,60 @@ impl Layout {
     }
 }
 
+/// Custom Markdown syntax highlighting colors for the plain editor and
+/// expanded formulas in Live Preview. Each color is stored as `#RRGGBB`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyntaxColors {
+    pub enabled: bool,
+    pub h1: String,
+    pub h2: String,
+    pub h3: String,
+    pub h4: String,
+    pub h5: String,
+    pub h6: String,
+    pub inline_math: String,
+    pub block_math: String,
+    pub bold: String,
+    pub italic: String,
+    pub inline_code: String,
+    pub code_block: String,
+}
+
+impl Default for SyntaxColors {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            h1: "#C2410C".to_string(),
+            h2: "#B45309".to_string(),
+            h3: "#15803D".to_string(),
+            h4: "#0F766E".to_string(),
+            h5: "#1D4ED8".to_string(),
+            h6: "#6D28D9".to_string(),
+            inline_math: "#7C3AED".to_string(),
+            block_math: "#0284C7".to_string(),
+            bold: "#BE123C".to_string(),
+            italic: "#0D9488".to_string(),
+            inline_code: "#059669".to_string(),
+            code_block: "#475569".to_string(),
+        }
+    }
+}
+
+/// Parse a `#RRGGBB` (or `RRGGBB`) hex string into `0xRRGGBB`.
+pub fn parse_hex_color(value: &str) -> Option<u32> {
+    let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// Normalize a hex string to `#RRGGBB` uppercase if valid.
+pub fn normalize_hex_color(value: &str) -> Option<String> {
+    parse_hex_color(value).map(|rgb| format!("#{rgb:06X}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -93,6 +147,8 @@ pub struct Settings {
     pub check_for_updates: bool,
     /// A release not to offer on startup again, like `0.1.4`.
     pub skipped_version: Option<String>,
+    /// Markdown syntax coloring in the plain editor and math colors in Live Preview.
+    pub syntax_colors: SyntaxColors,
 
     /// Hide everything but the text, dimming all but the current paragraph.
     /// Lasts until turned off or Malgel quits.
@@ -124,6 +180,7 @@ impl Default for Settings {
             language: None,
             check_for_updates: true,
             skipped_version: None,
+            syntax_colors: SyntaxColors::default(),
             focus_mode: false,
         }
     }
@@ -249,5 +306,14 @@ mod tests {
     fn font_size_is_clamped() {
         assert_eq!(clamp_font_size(100.), MAX_FONT_SIZE);
         assert_eq!(clamp_font_size(f32::NAN), DEFAULT_FONT_SIZE);
+    }
+
+    #[test]
+    fn parses_hex_colors() {
+        assert_eq!(parse_hex_color("#7c3aed"), Some(0x7C3AED));
+        assert_eq!(parse_hex_color("0284C7"), Some(0x0284C7));
+        assert_eq!(normalize_hex_color("  #abc123 "), Some("#ABC123".into()));
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("red"), None);
     }
 }
