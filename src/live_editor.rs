@@ -84,6 +84,16 @@ struct Cell {
     display: Display,
 }
 
+/// What a click in Live Preview landed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// An exact document offset (in the edited block or a plain companion).
+    Offset(usize),
+    /// An unedited sibling block holding objects (math, images, HTML): its
+    /// byte range in the document.
+    Object { start: usize, end: usize },
+}
+
 pub enum LiveEditorEvent {
     /// The text changed.
     Changed,
@@ -140,6 +150,10 @@ pub struct LiveEditor {
     /// same way, by where they start in the document: where they were laid
     /// out and how they map, for clicks on them.
     companions: HashMap<usize, (LeafGeometry, Display)>,
+    /// Sibling paragraphs or display-math blocks holding objects (inline math,
+    /// images, HTML), kept rendered by preview plugins: `(end, bounds)` keyed
+    /// by document start offset so clicks still land on them.
+    object_companions: HashMap<usize, (usize, Bounds<Pixels>)>,
     /// Drawn as the preview draws it, marks and caret hidden: opened to
     /// learn where a click on it landed.
     concealed: bool,
@@ -183,6 +197,7 @@ impl LiveEditor {
             cell_geometry: HashMap::new(),
             bounds: None,
             companions: HashMap::new(),
+            object_companions: HashMap::new(),
             concealed: false,
             cell_anchor: None,
             cell_head: None,
@@ -229,6 +244,7 @@ impl LiveEditor {
         self.origin = origin;
         self.frame = frame;
         self.companions.clear();
+        self.object_companions.clear();
         self.mode = mode;
         self.line_prefix = line_prefix;
         self.analysis = live_inline::analyze(&self.text, mode);
@@ -316,9 +332,10 @@ impl LiveEditor {
         cx.notify();
     }
 
-    /// The document offset drawn at `point`: in the text edited, a table
-    /// cell or another paragraph of the list or quote, whichever is nearest.
-    pub fn locate(&self, point: Point<Pixels>) -> Option<usize> {
+    /// What was drawn at `point`: an exact offset in the text edited, a table
+    /// cell, or a plain companion paragraph, or the range of an object-holding
+    /// sibling block (inline math, images, HTML), whichever is nearest.
+    pub fn locate_hit(&self, point: Point<Pixels>) -> Option<Hit> {
         let distance = |bounds: Bounds<Pixels>| {
             let dy = if point.y < bounds.top() {
                 bounds.top() - point.y
@@ -336,30 +353,58 @@ impl LiveEditor {
             };
             (dy, dx)
         };
-        let mut candidates: Vec<(&LeafGeometry, &Display, usize)> = Vec::new();
+        enum Candidate<'a> {
+            Leaf(&'a LeafGeometry, &'a Display, usize),
+            Object(usize, usize, Bounds<Pixels>),
+        }
+        impl Candidate<'_> {
+            fn bounds(&self) -> Bounds<Pixels> {
+                match self {
+                    Self::Leaf(geometry, _, _) => geometry.bounds(),
+                    Self::Object(_, _, bounds) => *bounds,
+                }
+            }
+        }
+        let mut candidates: Vec<Candidate<'_>> = Vec::new();
         if let Some((geometry, display)) = &self.drawn {
-            candidates.push((geometry, display, self.origin));
+            candidates.push(Candidate::Leaf(geometry, display, self.origin));
         }
         for cell in &self.cells {
             if let Some(geometry) = self.cell_geometry.get(&cell.key) {
-                candidates.push((geometry, &cell.display, cell.start));
+                candidates.push(Candidate::Leaf(geometry, &cell.display, cell.start));
             }
         }
         for (start, (geometry, display)) in &self.companions {
-            candidates.push((geometry, display, *start));
+            candidates.push(Candidate::Leaf(geometry, display, *start));
         }
-        let (geometry, display, start) = candidates.into_iter().min_by(|a, b| {
-            distance(a.0.bounds())
-                .partial_cmp(&distance(b.0.bounds()))
+        for (start, (end, bounds)) in &self.object_companions {
+            candidates.push(Candidate::Object(*start, *end, *bounds));
+        }
+        let best = candidates.into_iter().min_by(|a, b| {
+            distance(a.bounds())
+                .partial_cmp(&distance(b.bounds()))
                 .unwrap_or(std::cmp::Ordering::Equal)
         })?;
-        let index = geometry.index_for_position(point);
-        Some(start + display.to_source(index.min(display.text.len())))
+        match best {
+            Candidate::Leaf(geometry, display, start) => {
+                let index = geometry.index_for_position(point);
+                Some(Hit::Offset(
+                    start + display.to_source(index.min(display.text.len())),
+                ))
+            }
+            Candidate::Object(start, end, _) => Some(Hit::Object { start, end }),
+        }
     }
 
     /// Where another paragraph of the list or quote was laid out.
     pub fn companion_drawn(&mut self, start: usize, geometry: LeafGeometry, display: Display) {
         self.companions.insert(start, (geometry, display));
+    }
+
+    /// Where an object-holding sibling paragraph or display-math block was
+    /// laid out.
+    pub fn object_companion_drawn(&mut self, start: usize, end: usize, bounds: Bounds<Pixels>) {
+        self.object_companions.insert(start, (end, bounds));
     }
 
     /// Whether a button of the editor's own was pressed since last asked.
@@ -560,7 +605,7 @@ impl LiveEditor {
     }
 
     /// The source offset at a point in the window.
-    fn offset_at(&self, position: Point<Pixels>) -> Option<usize> {
+    pub fn offset_at(&self, position: Point<Pixels>) -> Option<usize> {
         let (geometry, display) = self.drawn.as_ref()?;
         let index = geometry.index_for_position(position);
         Some(display.to_source(index.min(display.text.len())))
@@ -1345,6 +1390,82 @@ impl LiveEditor {
                     .bottom(-px(18.))
                     .h(px(16.)),
             )
+    }
+}
+
+/// Lays out `child` and reports its bounds to `drawn`.
+pub struct BoundsProbe {
+    child: Option<AnyElement>,
+    #[allow(clippy::type_complexity)]
+    drawn: Option<Box<dyn FnOnce(Bounds<Pixels>, &mut App)>>,
+}
+
+impl BoundsProbe {
+    pub fn new(child: AnyElement, drawn: impl FnOnce(Bounds<Pixels>, &mut App) + 'static) -> Self {
+        Self {
+            child: Some(child),
+            drawn: Some(Box::new(drawn)),
+        }
+    }
+}
+
+impl IntoElement for BoundsProbe {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for BoundsProbe {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, AnyElement) {
+        let mut child = self.child.take().expect("laid out once");
+        (child.request_layout(window, cx), child)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        child: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.prepaint(window, cx);
+        if let Some(drawn) = self.drawn.take() {
+            drawn(bounds, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut AnyElement,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        child.paint(window, cx);
     }
 }
 

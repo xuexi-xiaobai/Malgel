@@ -42,7 +42,7 @@ use crate::{
     document::{LineEnding, display_name},
     format::{self, Edit},
     images, live,
-    live_editor::{LiveEditor, LiveEditorEvent, Placement},
+    live_editor::{Hit, LiveEditor, LiveEditorEvent, Placement},
     preview_ext,
     session::{self, DiskStamp, Recovery},
     settings::Layout,
@@ -1402,11 +1402,14 @@ impl DocumentView {
         };
         let block = blocks[ix].clone();
         if self.live_state.focus().as_ref() == Some(&block)
-            && let Some(offset) = self.live_editor.read(cx).locate(press)
+            && let Some(hit) = self.live_editor.read(cx).locate_hit(press)
         {
-            // Another paragraph of the list or quote being edited, which the
-            // editor draws too.
-            self.live_open_at(offset, window, cx);
+            match hit {
+                Hit::Offset(offset) => self.live_open_at(offset, window, cx),
+                Hit::Object { start, .. } => {
+                    self.live_open_object(&source, start, press, window, cx);
+                }
+            }
             return;
         }
         // Another block: open it drawn as the preview draws it, then put the
@@ -1416,10 +1419,29 @@ impl DocumentView {
         }) else {
             return;
         };
+        let expected_origin = first.range.start;
         let caret = first.range.end;
         self.live_open(first, caret..caret, window, cx);
         self.live_editor.update(cx, |editor, cx| editor.conceal(cx));
-        self.live_place(press, 20, window, cx);
+        self.live_place(press, expected_origin, 20, window, cx);
+    }
+
+    /// Open an object-holding sibling block (e.g. a list item containing
+    /// inline math) and place the caret inside that block at `press`.
+    fn live_open_object(
+        &mut self,
+        source: &str,
+        start: usize,
+        press: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editable = live::editable_at(source, start);
+        let expected_origin = editable.range.start;
+        let caret = editable.range.end;
+        self.live_open(editable, caret..caret, window, cx);
+        self.live_editor.update(cx, |editor, cx| editor.conceal(cx));
+        self.live_place_in(press, expected_origin, 20, window, cx);
     }
 
     /// Once what was opened for a click is laid out, edit it where `press`
@@ -1427,6 +1449,7 @@ impl DocumentView {
     fn live_place(
         &mut self,
         press: Point<Pixels>,
+        expected_origin: usize,
         frames: u8,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1435,12 +1458,58 @@ impl DocumentView {
         window.on_next_frame(move |window, cx| {
             _ = document.update(cx, |this, cx| {
                 let editor = this.live_editor.read(cx);
-                let offset = editor.text_bounds().and_then(|_| editor.locate(press));
-                match offset {
-                    Some(offset) => this.live_open_at(offset, window, cx),
-                    None if frames > 0 => this.live_place(press, frames - 1, window, cx),
+                let hit = (editor.origin() == expected_origin)
+                    .then(|| editor.locate_hit(press))
+                    .flatten();
+                match hit {
+                    Some(Hit::Offset(offset)) => this.live_open_at(offset, window, cx),
+                    Some(Hit::Object { start, .. }) => {
+                        let source = this.editor.read(cx).value().to_string();
+                        this.live_open_object(&source, start, press, window, cx);
+                    }
+                    None if frames > 0 => {
+                        this.live_place(press, expected_origin, frames - 1, window, cx)
+                    }
                     None => {
                         // Never laid out: just show it.
+                        let at = this
+                            .live_editable
+                            .as_ref()
+                            .map(|editable| editable.range.end);
+                        if let Some(at) = at {
+                            this.live_open_at(at, window, cx);
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// Place the caret inside the already-chosen block starting at
+    /// `expected_origin`, never jumping back to another sibling.
+    fn live_place_in(
+        &mut self,
+        press: Point<Pixels>,
+        expected_origin: usize,
+        frames: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let document = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            _ = document.update(cx, |this, cx| {
+                let editor = this.live_editor.read(cx);
+                let offset = (editor.origin() == expected_origin && editor.text_bounds().is_some())
+                    .then(|| editor.offset_at(press))
+                    .flatten();
+                match offset {
+                    Some(local) => {
+                        this.live_open_at(expected_origin + local, window, cx);
+                    }
+                    None if frames > 0 => {
+                        this.live_place_in(press, expected_origin, frames - 1, window, cx)
+                    }
+                    None => {
                         let at = this
                             .live_editable
                             .as_ref()

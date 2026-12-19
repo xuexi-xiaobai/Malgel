@@ -618,6 +618,14 @@ enum Part {
     /// Another paragraph of the list or quote being edited, starting at
     /// `start`, drawn the same way so a click on it can be placed.
     Companion { start: usize },
+    /// Another paragraph (or display-math block) of the list or quote being
+    /// edited that holds objects (inline math, images, HTML): kept rendered
+    /// with the preview plugins while its bounds remain clickable.
+    ObjectCompanion {
+        start: usize,
+        end: usize,
+        markdown: SharedString,
+    },
     /// A block drawn by a view of its own with an empty paragraph the editor
     /// stands in for: an empty list item, or a blank line after the block.
     Nested { markdown: SharedString, key: usize },
@@ -773,14 +781,39 @@ impl MarkdownPlugin for LiveBlockPlugin {
                 if !overlaps
                     && self.state.focus().is_some_and(|focus| {
                         focus.start <= range.start && range.end <= focus.end
-                    })
-                    && !crate::live_inline::analyze(
-                        cx.node_source(node).unwrap_or_default(),
-                        Mode::Prose,
-                    )
-                    .objects =>
+                    }) =>
             {
-                Part::Companion { start: range.start }
+                let node_source = cx.node_source(node).unwrap_or_default();
+                let is_object = crate::live_inline::analyze(node_source, Mode::Prose).objects
+                    || crate::preview_ext::display_math_source(node_source).is_some();
+                if is_object {
+                    let prefix = line_prefix(source, position.start.offset);
+                    let in_quote = prefix.contains('>');
+                    let indent = position.start.column.saturating_sub(1);
+                    Part::ObjectCompanion {
+                        start: range.start,
+                        end: range.end,
+                        markdown: clean_companion_markdown(node_source, indent, in_quote).into(),
+                    }
+                } else {
+                    Part::Companion { start: range.start }
+                }
+            }
+            (_, Node::Math(_))
+                if !overlaps
+                    && self.state.focus().is_some_and(|focus| {
+                        focus.start <= range.start && range.end <= focus.end
+                    }) =>
+            {
+                let node_source = cx.node_source(node).unwrap_or_default();
+                let prefix = line_prefix(source, position.start.offset);
+                let in_quote = prefix.contains('>');
+                let indent = position.start.column.saturating_sub(1);
+                Part::ObjectCompanion {
+                    start: range.start,
+                    end: range.end,
+                    markdown: clean_companion_markdown(node_source, indent, in_quote).into(),
+                }
             }
             _ => return None,
         };
@@ -840,6 +873,32 @@ impl MarkdownPlugin for LiveBlockPlugin {
                     ))
                     .into_any_element()
             }
+            Part::ObjectCompanion {
+                start,
+                end,
+                markdown,
+            } => {
+                let Some(extensions) = self.nested.get() else {
+                    return div().into_any_element();
+                };
+                let content = div()
+                    .w_full()
+                    .child(nested_view(
+                        ("live-object", *start),
+                        markdown.clone(),
+                        extensions.clone(),
+                        &self.env,
+                    ))
+                    .into_any_element();
+                let (start, end) = (*start, *end);
+                let editor = editor.downgrade();
+                crate::live_editor::BoundsProbe::new(content, move |bounds, cx| {
+                    _ = editor.update(cx, |editor, _| {
+                        editor.object_companion_drawn(start, end, bounds);
+                    });
+                })
+                .into_any_element()
+            }
             Part::Nested { markdown, key } => {
                 let Some(extensions) = self.nested.get() else {
                     return div().into_any_element();
@@ -854,6 +913,41 @@ impl MarkdownPlugin for LiveBlockPlugin {
             }
         }
     }
+}
+
+/// Strip blockquote markers or list continuation indentation from lines after
+/// the first so a sibling node extracted from a list or quote parses cleanly
+/// in a nested preview view.
+fn clean_companion_markdown(source: &str, indent: usize, in_quote: bool) -> String {
+    let mut out = String::with_capacity(source.len());
+    for (ix, line) in source.split_inclusive('\n').enumerate() {
+        if ix == 0 {
+            out.push_str(line);
+            continue;
+        }
+        let mut rest = line;
+        if in_quote {
+            while let Some(after) = rest.trim_start_matches([' ', '\t']).strip_prefix('>') {
+                rest = after.strip_prefix(' ').unwrap_or(after);
+            }
+        } else {
+            let mut stripped = 0usize;
+            for (byte_ix, ch) in rest.char_indices() {
+                if ch == ' ' && stripped < indent {
+                    stripped += 1;
+                } else {
+                    rest = &rest[byte_ix..];
+                    break;
+                }
+                if stripped == indent {
+                    rest = &rest[byte_ix + ch.len_utf8()..];
+                    break;
+                }
+            }
+        }
+        out.push_str(rest);
+    }
+    out
 }
 
 /// A heading's size, line height and the gap above it, relative to the
@@ -1150,5 +1244,25 @@ mod tests {
         assert_eq!(diff("café", "cafés"), (5..5, "s"));
         assert_eq!(diff("naïve", "naive"), (2..4, "i"));
         assert_eq!(utf16_range("a😀b", &(1..5)), 1..3);
+    }
+
+    #[test]
+    fn cleans_object_companion_markdown() {
+        assert_eq!(
+            clean_companion_markdown("item $a + b$", 2, false),
+            "item $a + b$"
+        );
+        assert_eq!(
+            clean_companion_markdown("first $a$\n   second $b$", 3, false),
+            "first $a$\nsecond $b$"
+        );
+        assert_eq!(
+            clean_companion_markdown("quote $a$\n> more $b$", 2, true),
+            "quote $a$\nmore $b$"
+        );
+        assert_eq!(
+            clean_companion_markdown("$$\n> x^2\n> $$", 2, true),
+            "$$\nx^2\n$$"
+        );
     }
 }
