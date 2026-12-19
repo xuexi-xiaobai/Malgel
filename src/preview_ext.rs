@@ -269,8 +269,15 @@ struct Formula {
     style: MathStyle,
 }
 
-pub(crate) fn inline_math_node(tex: &str, source: &str) -> MarkdownNode {
-    formula_node(tex, MathStyle::Inline, source)
+pub(crate) fn inline_math_node_with_style(
+    tex: &str,
+    source: &str,
+    style: MathStyle,
+) -> MarkdownNode {
+    // Always keep the plugin name `"inline-math"` so GPUI Base dispatches
+    // inline rendering to `InlineMathPlugin` (not `BlockMathPlugin`, which is
+    // block-only and falls back to raw source text when rendered inline).
+    formula_node_named("inline-math", tex, style, source)
 }
 
 fn formula_node(tex: &str, style: MathStyle, source: &str) -> MarkdownNode {
@@ -278,6 +285,10 @@ fn formula_node(tex: &str, style: MathStyle, source: &str) -> MarkdownNode {
         MathStyle::Inline => "inline-math",
         MathStyle::Display => "math",
     };
+    formula_node_named(name, tex, style, source)
+}
+
+fn formula_node_named(name: &str, tex: &str, style: MathStyle, source: &str) -> MarkdownNode {
     MarkdownNode::new(
         name,
         Formula {
@@ -663,7 +674,7 @@ impl MarkdownPlugin for InlineMathPlugin {
         } else {
             MathStyle::Inline
         };
-        Some(formula_node(&math.value, style, source))
+        Some(inline_math_node_with_style(&math.value, source, style))
     }
 
     fn render_inline(
@@ -998,6 +1009,10 @@ mod tests {
         let (w, h, b) = fit_math_size(1000., 40., 20., 500., 0.45);
         assert_eq!((w, h, b), (500., 20., 10.));
         assert_eq!(fit_math_size(200., 40., 20., 500., 0.45), (200., 40., 20.));
+        // Double-dollar inline nodes must still dispatch to `inline-math`.
+        let node = inline_math_node_with_style("a + b", "$$a + b$$", MathStyle::Display);
+        assert_eq!(node.name(), "inline-math");
+        assert_eq!(node.data::<Formula>().unwrap().style, MathStyle::Display);
     }
 
     #[test]

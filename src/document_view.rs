@@ -1499,6 +1499,9 @@ impl DocumentView {
     fn live_click(&mut self, up_pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let press = self.live_press.take();
         if self.live_editable.is_none() {
+            live_log(format_args!(
+                "[live_click] bail: live_editable is None (up={up_pos:?} press={press:?})"
+            ));
             return;
         }
         if self
@@ -1506,21 +1509,32 @@ impl DocumentView {
             .update(cx, |editor, _| editor.take_control_press())
         {
             // A button of the editor's own.
+            live_log(format_args!("[live_click] bail: control_press"));
             return;
         }
         if crate::links::take_link_clicked() {
             // Keep typing where the caret was after following the link (or
             // after the dialog asking first, which gives focus back on
             // closing).
+            live_log(format_args!("[live_click] bail: link_clicked"));
             self.live_editor
                 .update(cx, |editor, cx| editor.focus(window, cx));
             return;
         }
         let Some(press) = press else {
+            live_log(format_args!(
+                "[live_click] bail: press is None (up={up_pos:?} editable={:?} bounds={:?})",
+                self.live_editable.as_ref().map(|e| &e.target),
+                self.live_editor.read(cx).debug_bounds()
+            ));
             return;
         };
         if self.live_editor.read(cx).contains(press) {
             // The editor handles its own clicks.
+            live_log(format_args!(
+                "[live_click] bail: live_editor.contains({press:?}) bounds={:?}",
+                self.live_editor.read(cx).debug_bounds()
+            ));
             return;
         }
         let drag_px = (up_pos.x - press.x).abs().max((up_pos.y - press.y).abs());
@@ -1533,10 +1547,16 @@ impl DocumentView {
             }
             if drag_px > px(5.) {
                 // Intentional text drag selection, to copy.
+                live_log(format_args!(
+                    "[live_click] bail: drag selection {range:?} drag_px={drag_px:?}"
+                ));
                 return;
             }
             // Stale selection (e.g. from earlier click inside a table): clear
             // it so a normal click always exits the previous block.
+            live_log(format_args!(
+                "[live_click] clear stale selection {range:?} drag_px={drag_px:?}"
+            ));
             self.preview
                 .update(cx, |preview, cx| preview.clear_selection(cx));
         }
@@ -1545,12 +1565,22 @@ impl DocumentView {
         let blocks = live::blocks(&source);
         let list = self.preview.read(cx).list_state().clone();
         if list.item_count() != blocks.len() {
+            live_log(format_args!(
+                "[live_click] bail: list.item_count()={} != blocks.len()={}",
+                list.item_count(),
+                blocks.len()
+            ));
             return;
         }
         let Some(ix) = (0..blocks.len()).find(|&ix| {
             list.bounds_for_item(ix)
                 .is_some_and(|row| row.top() <= press.y && press.y < row.bottom())
         }) else {
+            live_log(format_args!(
+                "[live_click] bail: no row contains y={:?} (items={})",
+                press.y,
+                blocks.len()
+            ));
             return;
         };
         let block = blocks[ix].clone();
@@ -1570,8 +1600,15 @@ impl DocumentView {
         let Some(first) = live::editables(&source).into_iter().find(|editable| {
             block.start <= editable.range.start && editable.range.end <= block.end
         }) else {
+            live_log(format_args!(
+                "[live_click] bail: no editable in block ix={ix} range={block:?}"
+            ));
             return;
         };
+        live_log(format_args!(
+            "[live_click] open block ix={ix} target={:?} range={:?}",
+            first.target, first.range
+        ));
         let expected_origin = first.range.start;
         let caret = first.range.end;
         self.live_open(first, caret..caret, window, cx);
@@ -2516,7 +2553,15 @@ impl DocumentView {
                 if event.button != MouseButton::Left {
                     return;
                 }
-                if !this.live_editor.read(cx).contains(event.position) {
+                let editor = this.live_editor.read(cx);
+                let inside = editor.contains(event.position);
+                let bounds = editor.debug_bounds();
+                live_log(format_args!(
+                    "[live_down] pos={:?} inside={inside} bounds={bounds:?} editable={:?}",
+                    event.position,
+                    this.live_editable.as_ref().map(|e| &e.target)
+                ));
+                if !inside {
                     this.live_editor
                         .update(cx, |editor, _| editor.clear_mouse_state());
                     this.live_press = Some(event.position);
@@ -2528,6 +2573,10 @@ impl DocumentView {
                 if event.button != MouseButton::Left {
                     return;
                 }
+                live_log(format_args!(
+                    "[live_up] pos={:?} press={:?}",
+                    event.position, this.live_press
+                ));
                 this.live_editor
                     .update(cx, |editor, _| editor.end_selecting());
                 let up_pos = event.position;
@@ -2762,6 +2811,36 @@ fn column_inset(width: Pixels, cx: &App) -> Pixels {
     ((width - column) / 2.).max(min)
 }
 
+/// Write Live Preview click diagnostics when `MALGEL_DEBUG_LIVE` is set.
+/// Writes to the path given in the env var, or `%TEMP%/malgel-live-debug.log`
+/// when set to `1`/`true`, so logs survive Windows `windows_subsystem`.
+fn live_log(args: std::fmt::Arguments<'_>) {
+    use std::{io::Write as _, path::PathBuf, sync::OnceLock};
+    static LOG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let Some(path) = LOG_PATH.get_or_init(|| {
+        let value = std::env::var_os("MALGEL_DEBUG_LIVE")?;
+        if value.is_empty() || value == "0" {
+            return None;
+        }
+        if value == "1" || value.eq_ignore_ascii_case("true") {
+            Some(std::env::temp_dir().join("malgel-live-debug.log"))
+        } else {
+            Some(PathBuf::from(value))
+        }
+    }) else {
+        return;
+    };
+    let line = format!("{args}\n");
+    eprint!("{line}");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2813,5 +2892,352 @@ mod tests {
         let stamp = chrono_like_timestamp();
         assert_eq!(stamp.len(), 15);
         assert!(stamp.starts_with("20"));
+    }
+
+    #[gpui_kit::test]
+    fn live_preview_exits_table_on_outside_click(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::VisualTestContext;
+
+        let md = concat!(
+            "# Top Heading\n\n",
+            "Above paragraph.\n\n",
+            "| Col A | Col B |\n",
+            "| --- | --- |\n",
+            "| $x^2$ | value |\n",
+            "| $\\alpha$ | other |\n\n",
+            "Below paragraph.\n",
+        );
+
+        let (doc, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Live,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                DocumentView::new(md.to_string(), None, LineEnding::Lf, window, cx)
+            })
+        };
+        let cx: &mut VisualTestContext = cx;
+        for _ in 0..8 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        }
+
+        let item_center = |ix: usize, cx: &mut VisualTestContext| {
+            doc.read_with(cx, |d, cx| {
+                let list = d.preview.read(cx).list_state();
+                let b = list.bounds_for_item(ix);
+                b.map(|b| b.center())
+            })
+        };
+        let dump = |label: &str, cx: &mut VisualTestContext| {
+            doc.read_with(cx, |d, cx| {
+                let ed = d.live_editor.read(cx);
+                let list = d.preview.read(cx).list_state();
+                let blocks = live::blocks(&d.editor.read(cx).value());
+                eprintln!(
+                    "[{label}] editable={:?} origin={} text_bounds={:?} cell_sel={} sel={:?} list_count={} blocks_len={} b0={:?} b1={:?} b2={:?} b3={:?}",
+                    d.live_editable.as_ref().map(|e| (&e.target, &e.range)),
+                    ed.origin(),
+                    ed.text_bounds(),
+                    ed.has_cell_selection(),
+                    d.preview.read(cx).selected_source_range(),
+                    list.item_count(),
+                    blocks.len(),
+                    list.bounds_for_item(0),
+                    list.bounds_for_item(1),
+                    list.bounds_for_item(2),
+                    list.bounds_for_item(3),
+                );
+            });
+        };
+
+        let click = |pos: Point<Pixels>, cx: &mut VisualTestContext| {
+            cx.simulate_mouse_down(pos, MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(pos, MouseButton::Left, Default::default());
+            for _ in 0..6 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                });
+            }
+        };
+
+        dump("initial", cx);
+        let p_table = item_center(2, cx).expect("table row bounds");
+        let p_below = item_center(3, cx).expect("below row bounds");
+        let p_above = item_center(1, cx).expect("above row bounds");
+        let p_head = item_center(0, cx).expect("heading row bounds");
+
+        // 1) Click into the table.
+        click(p_table, cx);
+        dump("after click table", cx);
+
+        // 2) Click a second spot inside the table (to mimic selecting another cell).
+        let p_table_2 = point(p_table.x + px(80.), p_table.y + px(24.));
+        click(p_table_2, cx);
+        dump("after click table 2", cx);
+
+        // 3) Now click outside the table: below paragraph!
+        click(p_below, cx);
+        dump("after click below", cx);
+        let below_target = doc.read_with(cx, |d, _| {
+            d.live_editable.as_ref().map(|e| e.target.clone())
+        });
+        assert_eq!(
+            below_target,
+            Some(live::Target::Paragraph),
+            "click below table failed"
+        );
+
+        // 4) Click back into table, then click heading above!
+        click(p_table, cx);
+        dump("after re-enter table", cx);
+        click(p_head, cx);
+        dump("after click heading", cx);
+        let head_target = doc.read_with(cx, |d, _| {
+            d.live_editable.as_ref().map(|e| e.target.clone())
+        });
+        assert!(
+            matches!(head_target, Some(live::Target::Heading(1))),
+            "click above table failed"
+        );
+
+        // 5) Click into table, drag slightly (3px) inside table, then click above paragraph!
+        click(p_table, cx);
+        cx.simulate_mouse_down(p_table, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(
+            point(p_table.x + px(3.), p_table.y + px(2.)),
+            Some(MouseButton::Left),
+            Default::default(),
+        );
+        cx.simulate_mouse_up(
+            point(p_table.x + px(3.), p_table.y + px(2.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        for _ in 0..6 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        }
+        dump("after slight drag in table", cx);
+        click(p_above, cx);
+        dump("after click above", cx);
+        let above_target = doc.read_with(cx, |d, _| {
+            d.live_editable.as_ref().map(|e| e.target.clone())
+        });
+        assert_eq!(
+            above_target,
+            Some(live::Target::Paragraph),
+            "click above paragraph failed"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn live_preview_exits_complex_table_in_all_scenarios(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::VisualTestContext;
+
+        let md = concat!(
+            "# 标题\n\n",
+            "前一段文本。\n\n",
+            "- **守法付费用户**：$$B_p = \\tau + GC(Y, f) \\tag{3}$$\n",
+            "- **逃票用户**（期望罚款 $\\pi \\cdot h$ 与成本 $EC$）\n\n",
+            "| 参数组 | 符号 | 含义 | 数值与说明 |\n",
+            "| --- | --- | --- | --- |\n",
+            "| **超弹性** | $\\xi_p, \\xi_e$ | 买票需求与逃票需求的**需求超弹性**（Boiteux 1956） | 含直接与交叉弹性 |\n",
+            "| **模拟参数** | $\\theta^p, \\theta^e, \\eta$ | NL 买票/逃票固有偏好常数与巢参数（越小替代越强） | $\\theta^p=0.34, \\theta^e=0.03, \\eta=0.87$ |\n",
+            "| | $\\beta_0, \\beta_1, \\beta_2$ | 逃票成本对单站上车人数 $b$ 和满载率 $\\phi$ 的常数弹性 | $\\beta_0=10.59, \\beta_1=-1.65, \\beta_2=-0.17$ |\n",
+            "| | $T, t, L, s, l$ | 纯行驶周转时间、人均上下车时间、线路全长、站距、平均乘距 | 2.72 h, 5 s, 60 km, 0.5 km, 10 km |\n\n",
+            "表格后面的普通文本段落。\n\n",
+            "## 另一个标题\n\n",
+            "另一个段落文本，包含公式 $a + b$。\n",
+        );
+
+        let (doc, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Live,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                DocumentView::new(md.to_string(), None, LineEnding::Lf, window, cx)
+            })
+        };
+        let cx: &mut VisualTestContext = cx;
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..8 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                });
+            }
+        };
+        settle(cx);
+
+        let dump = |label: &str, cx: &mut VisualTestContext| {
+            doc.read_with(cx, |d, cx| {
+                let ed = d.live_editor.read(cx);
+                let list = d.preview.read(cx).list_state();
+                let blocks = live::blocks(&d.editor.read(cx).value());
+                eprintln!(
+                    "[{label}] editable={:?} origin={} gen={} bounds={:?} cell_sel={} sel={:?} list={} blocks={} b3={:?} b4={:?} b5={:?}",
+                    d.live_editable.as_ref().map(|e| (&e.target, &e.range)),
+                    ed.origin(),
+                    ed.generation(),
+                    ed.debug_bounds(),
+                    ed.has_cell_selection(),
+                    d.preview.read(cx).selected_source_range(),
+                    list.item_count(),
+                    blocks.len(),
+                    list.bounds_for_item(3),
+                    list.bounds_for_item(4),
+                    list.bounds_for_item(5),
+                );
+            });
+        };
+        let click = |pos: Point<Pixels>, cx: &mut VisualTestContext| {
+            cx.simulate_mouse_down(pos, MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(pos, MouseButton::Left, Default::default());
+            settle(cx);
+        };
+        let item_bounds = |ix: usize, cx: &mut VisualTestContext| {
+            doc.read_with(cx, |d, cx| {
+                d.preview.read(cx).list_state().bounds_for_item(ix)
+            })
+        };
+
+        dump("complex init", cx);
+        let b_list = item_bounds(2, cx).unwrap();
+        let b_table = item_bounds(3, cx).unwrap();
+        let b_after = item_bounds(4, cx).unwrap();
+        let b_h2 = item_bounds(5, cx).unwrap();
+
+        // A) Click table -> click math cell (col 1, row 1) -> type a char -> click paragraph after
+        click(
+            point(b_table.left() + px(140.), b_table.top() + px(55.)),
+            cx,
+        );
+        dump("A1 after click math cell", cx);
+        click(point(b_after.left() + px(40.), b_after.center().y), cx);
+        dump("A2 after click paragraph after", cx);
+        let t = doc.read_with(cx, |d, _| {
+            d.live_editable.as_ref().map(|e| e.target.clone())
+        });
+        assert_eq!(t, Some(live::Target::Paragraph), "A2 failed");
+
+        // B) Click table -> drag across TWO cells -> click heading below
+        click(point(b_table.left() + px(40.), b_table.top() + px(55.)), cx);
+        cx.simulate_mouse_down(
+            point(b_table.left() + px(40.), b_table.top() + px(55.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.simulate_mouse_move(
+            point(b_table.left() + px(180.), b_table.top() + px(120.)),
+            Some(MouseButton::Left),
+            Default::default(),
+        );
+        cx.simulate_mouse_up(
+            point(b_table.left() + px(180.), b_table.top() + px(120.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        settle(cx);
+        dump("B1 after drag across cells", cx);
+        click(point(b_h2.left() + px(40.), b_h2.center().y), cx);
+        dump("B2 after click h2", cx);
+        let t = doc.read_with(cx, |d, _| {
+            d.live_editable.as_ref().map(|e| e.target.clone())
+        });
+        assert!(matches!(t, Some(live::Target::Heading(2))), "B2 failed");
+
+        // C) Click table -> click formula list item ABOVE table!
+        click(
+            point(b_table.left() + px(140.), b_table.top() + px(55.)),
+            cx,
+        );
+        dump("C1 in table", cx);
+        click(point(b_list.left() + px(40.), b_list.top() + px(12.)), cx);
+        dump("C2 after click list above", cx);
+        let t = doc.read_with(cx, |d, _| {
+            d.live_editable.as_ref().map(|e| e.target.clone())
+        });
+        assert_eq!(t, Some(live::Target::Paragraph), "C2 failed");
+
+        // D) Click table -> simulate click in blank space RIGHT OF text on after paragraph
+        click(
+            point(b_table.left() + px(140.), b_table.top() + px(55.)),
+            cx,
+        );
+        click(point(b_after.right() - px(20.), b_after.center().y), cx);
+        dump("D after click right side of paragraph below", cx);
+        let t = doc.read_with(cx, |d, _| {
+            d.live_editable.as_ref().map(|e| e.target.clone())
+        });
+        assert_eq!(t, Some(live::Target::Paragraph), "D failed");
+
+        // E) Click table -> simulate click with slight 2px jitter on heading below
+        click(
+            point(b_table.left() + px(140.), b_table.top() + px(55.)),
+            cx,
+        );
+        let p = point(b_h2.left() + px(40.), b_h2.center().y);
+        cx.simulate_mouse_down(p, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(
+            point(p.x + px(2.), p.y + px(1.)),
+            Some(MouseButton::Left),
+            Default::default(),
+        );
+        cx.simulate_mouse_up(
+            point(p.x + px(2.), p.y + px(1.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        settle(cx);
+        dump("E after jitter click h2", cx);
+        let t = doc.read_with(cx, |d, _| {
+            d.live_editable.as_ref().map(|e| e.target.clone())
+        });
+        assert!(matches!(t, Some(live::Target::Heading(2))), "E failed");
+
+        // F) Click table -> scroll window slightly -> click paragraph after
+        click(
+            point(b_table.left() + px(140.), b_table.top() + px(55.)),
+            cx,
+        );
+        doc.update(cx, |d, cx| {
+            d.preview.read(cx).list_state().scroll_by(px(40.));
+            cx.notify();
+        });
+        settle(cx);
+        let b_after_scrolled = item_bounds(4, cx).unwrap();
+        dump("F1 after scroll while in table", cx);
+        click(
+            point(
+                b_after_scrolled.left() + px(40.),
+                b_after_scrolled.center().y,
+            ),
+            cx,
+        );
+        dump("F2 after click paragraph after scroll", cx);
+        let t = doc.read_with(cx, |d, _| {
+            d.live_editable.as_ref().map(|e| e.target.clone())
+        });
+        assert_eq!(t, Some(live::Target::Paragraph), "F2 failed");
     }
 }

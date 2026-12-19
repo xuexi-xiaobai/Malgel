@@ -252,6 +252,10 @@ impl LiveEditor {
         self.generation
     }
 
+    pub(crate) fn debug_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.bounds
+    }
+
     pub fn value(&self) -> &str {
         &self.text
     }
@@ -1221,10 +1225,17 @@ pub fn paragraph(
                 math_colors,
             );
         }
-        paragraph.push(InlineNode::custom(crate::preview_ext::inline_math_node(
-            &atom.tex,
-            &atom.source,
-        )));
+        paragraph.push(InlineNode::custom(
+            crate::preview_ext::inline_math_node_with_style(
+                &atom.tex,
+                &atom.source,
+                if atom.display {
+                    crate::math::MathStyle::Display
+                } else {
+                    crate::math::MathStyle::Inline
+                },
+            ),
+        ));
         at = atom.range.end;
     }
     if at < display.text.len() {
