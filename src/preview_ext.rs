@@ -9,13 +9,14 @@ use std::{
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     AnyElement, App, FontWeight, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, Rgba, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, WeakEntity, Window,
-    base::TextViewState,
+    ObjectFit, ParentElement as _, Rgba, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, WeakEntity, Window,
+    base::{InteractiveElementExt as _, TextViewState},
     component::{
         ActiveTheme as _, Icon, Sizable as _,
         button::Button,
         h_flex,
+        scroll::{ScrollableMask, Scrollbar, ScrollbarMode},
         text::{
             InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode,
             MarkdownParseContext, MarkdownPlugin, markdown_ast::Node,
@@ -33,6 +34,8 @@ use crate::{
     diagram::{self, DiagramTheme},
     html_block::{HtmlBlockPlugin, PreviewEnv, nested_view},
     math::{self, MathStyle},
+    settings::MathOverflow,
+    themes::AppSettings,
 };
 
 /// The parser configuration and plugins the preview renders with.
@@ -45,7 +48,10 @@ pub fn markdown_extensions(
     let diagrams = DiagramCache::new(preview);
     // The full set, for the content of `<details>` and aligned sections.
     let full = Arc::new(OnceLock::new());
-    let with_math = |extensions: MarkdownExtensions| {
+    // Inline-only segment view for prose split around embedded `$$…$$` formulas;
+    // `split_embedded: false` prevents any recursive re-splitting.
+    let segment_extensions = Arc::new(OnceLock::new());
+    let with_math = |extensions: MarkdownExtensions, split_embedded: bool| {
         extensions
             // These first, so they see every block before another plugin
             // claims it: one notes inline tags, the other hides the blocks
@@ -59,6 +65,9 @@ pub fn markdown_extensions(
             .plugin(crate::html_inline::HtmlInlinePlugin)
             .plugin(BlockMathPlugin {
                 cache: cache.clone(),
+                env: env.clone(),
+                body_extensions: segment_extensions.clone(),
+                split_embedded,
             })
             .plugin(InlineMathPlugin {
                 cache: cache.clone(),
@@ -67,9 +76,10 @@ pub fn markdown_extensions(
                 cache: diagrams.clone(),
             })
     };
+    _ = segment_extensions.set(with_math(MarkdownExtensions::default(), false));
     // Alert bodies are rendered by their own nested view, which needs math too.
     let alert = AlertPlugin {
-        body_extensions: with_math(MarkdownExtensions::default()),
+        body_extensions: with_math(MarkdownExtensions::default(), true),
         env: env.clone(),
     };
     // Live Preview's editor goes in before anything else can claim the
@@ -92,6 +102,7 @@ pub fn markdown_extensions(
             .frontmatter()
             .plugin(live)
             .plugin(table()),
+        true,
     )
     .plugin(gpui_kit::component::text::FrontmatterPlugin::new())
     .plugin(alert);
@@ -103,10 +114,11 @@ pub fn markdown_extensions(
                 .frontmatter()
                 .plugin(placeholder)
                 .plugin(table()),
+            true,
         )
         .plugin(gpui_kit::component::text::FrontmatterPlugin::new())
         .plugin(AlertPlugin {
-            body_extensions: with_math(MarkdownExtensions::default()),
+            body_extensions: with_math(MarkdownExtensions::default(), true),
             env: env.clone(),
         }),
     );
@@ -280,14 +292,6 @@ pub(crate) fn inline_math_node_with_style(
     formula_node_named("inline-math", tex, style, source)
 }
 
-fn formula_node(tex: &str, style: MathStyle, source: &str) -> MarkdownNode {
-    let name = match style {
-        MathStyle::Inline => "inline-math",
-        MathStyle::Display => "math",
-    };
-    formula_node_named(name, tex, style, source)
-}
-
 fn formula_node_named(name: &str, tex: &str, style: MathStyle, source: &str) -> MarkdownNode {
     MarkdownNode::new(
         name,
@@ -439,6 +443,95 @@ pub(crate) fn fit_math_size(
     )
 }
 
+/// Choose the rendered size and whether a horizontal scrollbar is needed
+/// for a wide display formula under `mode`.
+pub(crate) fn math_dimensions(
+    width: f32,
+    height: f32,
+    baseline: f32,
+    max_width: f32,
+    min_scale: f32,
+    mode: MathOverflow,
+) -> (f32, f32, bool) {
+    match mode {
+        MathOverflow::Scale => {
+            let (w, h, _) = fit_math_size(width, height, baseline, max_width, min_scale);
+            (w, h, w > max_width)
+        }
+        MathOverflow::Scroll => (width, height, max_width > 0. && width > max_width),
+    }
+}
+
+/// Render a formula image centered when it fits, or left-aligned inside a
+/// horizontally scrollable box with a persistent scrollbar right below it.
+fn render_math_overflow_box(
+    id: SharedString,
+    math: &PreparedMath,
+    max_width: f32,
+    min_scale: f32,
+    mode: MathOverflow,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let (w, h, overflow) = math_dimensions(
+        math.width,
+        math.height,
+        math.baseline,
+        max_width,
+        min_scale,
+        mode,
+    );
+    if !overflow {
+        return div()
+            .flex()
+            .justify_center()
+            .w_full()
+            .child(math_image_sized(math, w, h))
+            .into_any_element();
+    }
+    let scroll_id = SharedString::from(format!("{id}-scroll"));
+    let scroll_handle = window
+        .use_keyed_state(scroll_id.clone(), cx, |_, _| ScrollHandle::default())
+        .read(cx)
+        .clone();
+    div()
+        .id(id.clone())
+        .relative()
+        .w_full()
+        .pb(px(14.))
+        .child(
+            // Left-aligned when scrolling horizontally so the left edge of a
+            // wide equation is never clipped by flexbox centering.
+            div()
+                .id(scroll_id)
+                .w_full()
+                .overflow_x_scroll()
+                .lock_scroll_axis()
+                .track_scroll(&scroll_handle)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(w))
+                        .child(math_image_sized(math, w, h)),
+                ),
+        )
+        .child(ScrollableMask::vertical_wheel(&scroll_handle))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(12.))
+                .child(
+                    Scrollbar::horizontal(&scroll_handle)
+                        .id(SharedString::from(format!("{id}-sb")))
+                        .mode(ScrollbarMode::Always),
+                ),
+        )
+        .into_any_element()
+}
+
 /// Floating rendered formula preview shown beneath an expanded formula while
 /// editing it in Live Preview (styled like Typora's math preview popover).
 pub(crate) fn render_math_preview_popover(
@@ -447,6 +540,7 @@ pub(crate) fn render_math_preview_popover(
     cache: &MathCache,
     font_size: f32,
     max_width: f32,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let formula = Formula {
@@ -458,6 +552,7 @@ pub(crate) fn render_math_preview_popover(
         MathStyle::Inline => INLINE_MATH_SCALE,
     };
     let render_size = (font_size * scale).round().max(12.);
+    let mode = AppSettings::get(cx).math_overflow;
     let dark = cx.theme().mode.is_dark();
     let (bg, border, text_color) = if dark {
         (
@@ -475,16 +570,28 @@ pub(crate) fn render_math_preview_popover(
     let content_max_w = (max_width - 32.).max(160.);
     let body = match cache.get(&formula, render_size, text_color, cx) {
         Lookup::Ready(math) => {
-            let (w, h, _) =
-                fit_math_size(math.width, math.height, math.baseline, content_max_w, 0.55);
-            if w <= content_max_w {
+            let (w, h, overflow) = math_dimensions(
+                math.width,
+                math.height,
+                math.baseline,
+                content_max_w,
+                0.55,
+                mode,
+            );
+            if !overflow {
                 math_image_sized(&math, w, h).into_any_element()
             } else {
                 div()
-                    .id("math-popover-scroll")
-                    .max_w(px(content_max_w))
-                    .overflow_x_scroll()
-                    .child(math_image_sized(&math, w, h))
+                    .w(px(content_max_w))
+                    .child(render_math_overflow_box(
+                        SharedString::from(format!("math-popover-{}", content_hash(tex))),
+                        &math,
+                        content_max_w,
+                        0.55,
+                        mode,
+                        window,
+                        cx,
+                    ))
                     .into_any_element()
             }
         }
@@ -550,14 +657,139 @@ pub(crate) fn is_double_dollar(source: &str) -> bool {
     trimmed.len() >= 4 && trimmed.starts_with("$$") && trimmed.ends_with("$$")
 }
 
-/// Display math: `$$` fences, or a paragraph that is only `$$ … $$`.
+/// A segment of a paragraph that contains one or more embedded `$$…$$`
+/// display formulas so each display formula renders on its own line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParagraphPart {
+    Markdown(String),
+    DisplayMath(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MathBlockData {
+    Single(Formula),
+    Segments { key: u64, parts: Vec<ParagraphPart> },
+}
+
+/// Split a paragraph containing embedded `$$…$$` `InlineMath` nodes into
+/// alternating prose segments and standalone display formulas. Returns `None`
+/// when the paragraph has no embedded double-dollar formulas.
+fn split_embedded_display_math(
+    paragraph: &markdown::mdast::Paragraph,
+    source: &str,
+    full_source: &str,
+) -> Option<Vec<ParagraphPart>> {
+    let base = paragraph.position.as_ref()?.start.offset;
+    let indent = paragraph.position.as_ref()?.start.column.saturating_sub(1);
+    let in_quote = crate::live::line_prefix(full_source, base).contains('>');
+    let clean_text = |raw: &str| {
+        let dedented = crate::live::clean_companion_markdown(raw, indent, in_quote);
+        dedented.trim().to_string()
+    };
+
+    let mut parts = Vec::new();
+    let mut cursor = 0usize;
+    let mut found = false;
+
+    for child in &paragraph.children {
+        let Node::InlineMath(math) = child else {
+            continue;
+        };
+        let Some(pos) = math.position.as_ref() else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (
+            pos.start.offset.checked_sub(base),
+            pos.end.offset.checked_sub(base),
+        ) else {
+            continue;
+        };
+        let Some(raw) = source.get(start..end) else {
+            continue;
+        };
+        if !is_double_dollar(raw) {
+            continue;
+        }
+        let tex = math.value.trim();
+        if tex.is_empty() {
+            continue;
+        }
+        found = true;
+        if let Some(before) = source.get(cursor..start) {
+            let text = clean_text(before);
+            if !text.is_empty() {
+                parts.push(ParagraphPart::Markdown(text));
+            }
+        }
+        parts.push(ParagraphPart::DisplayMath(tex.to_string()));
+        cursor = end;
+    }
+
+    if !found {
+        return None;
+    }
+    if let Some(after) = source.get(cursor..) {
+        let text = clean_text(after);
+        if !text.is_empty() {
+            parts.push(ParagraphPart::Markdown(text));
+        }
+    }
+    Some(parts)
+}
+
+/// Display math: `$$` fences, a paragraph that is only `$$ … $$`, or a
+/// paragraph containing embedded `$$ … $$` formulas (split onto their own
+/// centered display lines).
 struct BlockMathPlugin {
     cache: MathCache,
+    env: Arc<PreviewEnv>,
+    body_extensions: Arc<OnceLock<MarkdownExtensions>>,
+    split_embedded: bool,
 }
 
 pub(crate) fn display_math_source(source: &str) -> Option<&str> {
     let body = source.trim().strip_prefix("$$")?.strip_suffix("$$")?.trim();
     (!body.is_empty()).then_some(body)
+}
+
+fn render_display_math_block(
+    id: SharedString,
+    formula: &Formula,
+    cache: &MathCache,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let font_size = f32::from(window.text_style().font_size.to_pixels(window.rem_size()));
+    let font_size = (font_size * DISPLAY_MATH_SCALE).round();
+    let foreground = cx.theme().foreground;
+    let mode = AppSettings::get(cx).math_overflow;
+    let max_width = (crate::html_inline::column_width() - 8.).max(120.);
+
+    let content = match cache.get(formula, font_size, foreground, cx) {
+        Lookup::Ready(math) => {
+            render_math_overflow_box(id, &math, max_width, 0.6, mode, window, cx)
+        }
+        Lookup::Waiting => div()
+            .flex()
+            .justify_center()
+            .w_full()
+            .child(math_source(&formula.tex, cx.theme().muted_foreground, cx))
+            .into_any_element(),
+        Lookup::Failed(error) => v_flex()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .child(math_source(&formula.tex, cx.theme().danger, cx))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(error),
+            )
+            .into_any_element(),
+    };
+
+    div().w_full().py_2().child(content).into_any_element()
 }
 
 impl MarkdownPlugin for BlockMathPlugin {
@@ -571,69 +803,103 @@ impl MarkdownPlugin for BlockMathPlugin {
 
     fn parse(&self, node: &Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
         match node {
-            Node::Math(math) => Some(formula_node(
-                &math.value,
-                MathStyle::Display,
-                cx.node_source(node).unwrap_or(&math.value),
-            )),
-            Node::Paragraph(_) => {
+            Node::Math(math) => {
+                let source = cx.node_source(node).unwrap_or(&math.value);
+                Some(
+                    MarkdownNode::new(
+                        "math",
+                        MathBlockData::Single(Formula {
+                            tex: math.value.clone(),
+                            style: MathStyle::Display,
+                        }),
+                    )
+                    .text(math.value.trim().to_string())
+                    .accessibility_label(format!("Formula: {}", math.value.trim()))
+                    .markdown(source.to_string()),
+                )
+            }
+            Node::Paragraph(paragraph) => {
                 let source = cx.node_source(node)?;
-                let tex = display_math_source(source)?;
-                Some(formula_node(tex, MathStyle::Display, source))
+                if let Some(tex) = display_math_source(source) {
+                    return Some(
+                        MarkdownNode::new(
+                            "math",
+                            MathBlockData::Single(Formula {
+                                tex: tex.to_string(),
+                                style: MathStyle::Display,
+                            }),
+                        )
+                        .text(tex.trim().to_string())
+                        .accessibility_label(format!("Formula: {}", tex.trim()))
+                        .markdown(source.to_string()),
+                    );
+                }
+                if !self.split_embedded {
+                    return None;
+                }
+                let parts = split_embedded_display_math(paragraph, source, cx.source())?;
+                Some(
+                    MarkdownNode::new(
+                        "math",
+                        MathBlockData::Segments {
+                            key: content_hash(source),
+                            parts,
+                        },
+                    )
+                    .text(source.trim().to_string())
+                    .markdown(source.to_string()),
+                )
             }
             _ => None,
         }
     }
 
     fn render(&self, node: &MarkdownNode, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let formula = node.data::<Formula>().expect("math node data");
-        let font_size = f32::from(window.text_style().font_size.to_pixels(window.rem_size()));
-        let font_size = (font_size * DISPLAY_MATH_SCALE).round();
-        let foreground = cx.theme().foreground;
-
-        let max_width = (crate::html_inline::column_width() - 8.).max(120.);
-        let (content, overflow) = match self.cache.get(formula, font_size, foreground, cx) {
-            Lookup::Ready(math) => {
-                let (w, h, _) =
-                    fit_math_size(math.width, math.height, math.baseline, max_width, 0.6);
-                (
-                    math_image_sized(&math, w, h).into_any_element(),
-                    w > max_width,
-                )
+        match node.data::<MathBlockData>().expect("math node data") {
+            MathBlockData::Single(formula) => render_display_math_block(
+                SharedString::from(format!("math-{}", content_hash(&formula.tex))),
+                formula,
+                &self.cache,
+                window,
+                cx,
+            ),
+            MathBlockData::Segments { key, parts } => {
+                let mut stack = v_flex().w_full().gap_1();
+                let extensions = self.body_extensions.get().cloned();
+                for (ix, part) in parts.iter().enumerate() {
+                    match part {
+                        ParagraphPart::Markdown(md) => {
+                            if let Some(extensions) = &extensions {
+                                stack = stack.child(nested_view(
+                                    SharedString::from(format!("math-seg-{key}-{ix}")),
+                                    md.clone().into(),
+                                    extensions.clone(),
+                                    &self.env,
+                                ));
+                            } else {
+                                stack = stack.child(div().w_full().child(md.clone()));
+                            }
+                        }
+                        ParagraphPart::DisplayMath(tex) => {
+                            let formula = Formula {
+                                tex: tex.clone(),
+                                style: MathStyle::Display,
+                            };
+                            stack = stack.child(render_display_math_block(
+                                SharedString::from(format!(
+                                    "math-seg-{key}-{ix}-{}",
+                                    content_hash(tex)
+                                )),
+                                &formula,
+                                &self.cache,
+                                window,
+                                cx,
+                            ));
+                        }
+                    }
+                }
+                stack.into_any_element()
             }
-            Lookup::Waiting => (
-                math_source(&formula.tex, cx.theme().muted_foreground, cx).into_any_element(),
-                false,
-            ),
-            Lookup::Failed(error) => (
-                v_flex()
-                    .items_center()
-                    .gap_1()
-                    .child(math_source(&formula.tex, cx.theme().danger, cx))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(error),
-                    )
-                    .into_any_element(),
-                false,
-            ),
-        };
-
-        let container = div()
-            .id(SharedString::from(format!(
-                "math-{}",
-                content_hash(&formula.tex)
-            )))
-            .w_full()
-            .py_1();
-        if overflow {
-            // Left-aligned when scrolling horizontally so the left edge of a
-            // wide equation is never clipped by flexbox centering.
-            container.overflow_x_scroll().child(content)
-        } else {
-            container.flex().justify_center().child(content)
         }
     }
 }
@@ -1013,6 +1279,82 @@ mod tests {
         let node = inline_math_node_with_style("a + b", "$$a + b$$", MathStyle::Display);
         assert_eq!(node.name(), "inline-math");
         assert_eq!(node.data::<Formula>().unwrap().style, MathStyle::Display);
+        // Scale vs Scroll overflow modes.
+        assert_eq!(
+            math_dimensions(1000., 40., 20., 500., 0.6, MathOverflow::Scale),
+            (600., 24., true)
+        );
+        assert_eq!(
+            math_dimensions(1000., 40., 20., 500., 0.6, MathOverflow::Scroll),
+            (1000., 40., true)
+        );
+        assert_eq!(
+            math_dimensions(300., 40., 20., 500., 0.6, MathOverflow::Scroll),
+            (300., 40., false)
+        );
+    }
+
+    #[test]
+    fn splits_embedded_display_math_paragraphs() {
+        let parse_first_paragraph = |source: &str| {
+            let root =
+                markdown::to_mdast(source, &crate::analysis::preview_parse_options()).unwrap();
+            fn find<'a>(node: &'a Node) -> Option<&'a markdown::mdast::Paragraph> {
+                match node {
+                    Node::Paragraph(p) => Some(p),
+                    Node::Root(r) => r.children.iter().find_map(find),
+                    Node::List(l) => l.children.iter().find_map(find),
+                    Node::ListItem(i) => i.children.iter().find_map(find),
+                    Node::Blockquote(b) => b.children.iter().find_map(find),
+                    _ => None,
+                }
+            }
+            let p = find(&root).expect("paragraph");
+            let pos = p.position.as_ref().unwrap();
+            let slice = &source[pos.start.offset..pos.end.offset];
+            split_embedded_display_math(p, slice, source)
+        };
+
+        let s1 = "- **最优期望罚款 Eq. (11)**： $$ \\pi^* = \\tau^* \\tag{11} $$";
+        assert_eq!(
+            parse_first_paragraph(s1),
+            Some(vec![
+                ParagraphPart::Markdown("**最优期望罚款 Eq. (11)**：".to_string()),
+                ParagraphPart::DisplayMath("\\pi^* = \\tau^* \\tag{11}".to_string()),
+            ])
+        );
+
+        let s2 = "$$ \\xi_p = \\lambda \\tag{12} $$ 其中需求超弹性";
+        assert_eq!(
+            parse_first_paragraph(s2),
+            Some(vec![
+                ParagraphPart::DisplayMath("\\xi_p = \\lambda \\tag{12}".to_string()),
+                ParagraphPart::Markdown("其中需求超弹性".to_string()),
+            ])
+        );
+
+        let s3 = "a $x$ b $$y$$ c $z$ d";
+        assert_eq!(
+            parse_first_paragraph(s3),
+            Some(vec![
+                ParagraphPart::Markdown("a $x$ b".to_string()),
+                ParagraphPart::DisplayMath("y".to_string()),
+                ParagraphPart::Markdown("c $z$ d".to_string()),
+            ])
+        );
+
+        let s4 = "costs $5 and $10 with $x$";
+        assert_eq!(parse_first_paragraph(s4), None);
+
+        let s5 = "- first line\n  continuation $$z = 1$$\n  tail line";
+        assert_eq!(
+            parse_first_paragraph(s5),
+            Some(vec![
+                ParagraphPart::Markdown("first line\ncontinuation".to_string()),
+                ParagraphPart::DisplayMath("z = 1".to_string()),
+                ParagraphPart::Markdown("tail line".to_string()),
+            ])
+        );
     }
 
     #[test]

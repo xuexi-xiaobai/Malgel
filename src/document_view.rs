@@ -161,6 +161,8 @@ pub struct DocumentView {
     syntax_decorations: Option<TextDecorationCollection>,
     /// Last `(revision, colors)` applied to `syntax_decorations`.
     syntax_applied: Option<(usize, SyntaxColors)>,
+    /// Last `math_overflow` mode applied to the preview.
+    math_overflow_applied: crate::settings::MathOverflow,
     /// Preview block briefly highlighted after jumping via Outline:
     /// `(block_ix, token, opacity)`.
     heading_flash: Option<(usize, u64, f32)>,
@@ -301,6 +303,7 @@ impl DocumentView {
             focus_block: None,
             syntax_decorations: None,
             syntax_applied: None,
+            math_overflow_applied: settings.math_overflow,
             heading_flash: None,
             heading_flash_seq: 0,
             heading_flash_task: None,
@@ -613,6 +616,10 @@ impl DocumentView {
         self.focus_block = None;
         self.update_focus_dimming(cx);
         self.update_syntax_highlighting(cx);
+        if settings.math_overflow != self.math_overflow_applied {
+            self.math_overflow_applied = settings.math_overflow;
+            self.reparse_preview();
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1538,18 +1545,20 @@ impl DocumentView {
             return;
         }
         let drag_px = (up_pos.x - press.x).abs().max((up_pos.y - press.y).abs());
+        if drag_px > px(5.) {
+            // Intentional drag (e.g. selecting text to copy or dragging a wide
+            // formula's horizontal scrollbar): do not enter edit mode.
+            live_log(format_args!(
+                "[live_click] bail: drag drag_px={drag_px:?} sel={:?}",
+                self.preview.read(cx).selected_source_range()
+            ));
+            return;
+        }
         if let Some(range) = self.preview.read(cx).selected_source_range() {
             if range.is_empty() {
                 self.preview
                     .update(cx, |preview, cx| preview.clear_selection(cx));
                 self.live_open_at(range.start, window, cx);
-                return;
-            }
-            if drag_px > px(5.) {
-                // Intentional text drag selection, to copy.
-                live_log(format_args!(
-                    "[live_click] bail: drag selection {range:?} drag_px={drag_px:?}"
-                ));
                 return;
             }
             // Stale selection (e.g. from earlier click inside a table): clear
@@ -1651,10 +1660,11 @@ impl DocumentView {
         window.on_next_frame(move |window, cx| {
             _ = document.update(cx, |this, cx| {
                 let editor = this.live_editor.read(cx);
-                let hit = (editor.origin() == expected_origin
-                    && editor.generation() == expected_generation)
-                    .then(|| editor.locate_hit(press))
-                    .flatten();
+                if editor.origin() != expected_origin || editor.generation() != expected_generation
+                {
+                    return;
+                }
+                let hit = editor.locate_hit(press);
                 match hit {
                     Some(Hit::Offset(offset)) => this.live_open_at(offset, window, cx),
                     Some(Hit::Object { start, .. }) => {
@@ -1699,11 +1709,11 @@ impl DocumentView {
         window.on_next_frame(move |window, cx| {
             _ = document.update(cx, |this, cx| {
                 let editor = this.live_editor.read(cx);
-                let offset = (editor.origin() == expected_origin
-                    && editor.generation() == expected_generation
-                    && editor.text_bounds().is_some())
-                .then(|| editor.offset_at(press))
-                .flatten();
+                if editor.origin() != expected_origin || editor.generation() != expected_generation
+                {
+                    return;
+                }
+                let offset = editor.text_bounds().and_then(|_| editor.offset_at(press));
                 match offset {
                     Some(local) => {
                         this.live_open_at(expected_origin + local, window, cx);
@@ -3084,6 +3094,7 @@ mod tests {
                 cx.run_until_parked();
                 cx.update(|window, cx| {
                     window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
                 });
             }
         };
@@ -3239,5 +3250,109 @@ mod tests {
             d.live_editable.as_ref().map(|e| e.target.clone())
         });
         assert_eq!(t, Some(live::Target::Paragraph), "F2 failed");
+    }
+
+    #[gpui_kit::test]
+    fn live_preview_exits_table_before_redraw_and_after_simulated_frames(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::VisualTestContext;
+
+        let md = concat!(
+            "# Heading\n\n",
+            "| Col A | Col B |\n",
+            "| --- | --- |\n",
+            "| cell one | cell two |\n",
+            "| cell three | cell four |\n\n",
+            "Outside paragraph text.\n",
+        );
+
+        let (doc, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Live,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                DocumentView::new(md.to_string(), None, LineEnding::Lf, window, cx)
+            })
+        };
+        let cx: &mut VisualTestContext = cx;
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..8 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+            }
+        };
+        settle(cx);
+
+        let (table_bounds, outside) = doc.read_with(cx, |d, cx| {
+            let list = d.preview.read(cx).list_state();
+            let table = list.bounds_for_item(1).expect("table bounds");
+            let para = list.bounds_for_item(2).expect("paragraph bounds");
+            (table, point(para.left() + px(40.), para.center().y))
+        });
+
+        // Enter the table so inactive cells populate `cells` / `cell_geometry`.
+        let inside = point(table_bounds.left() + px(40.), table_bounds.top() + px(55.));
+        cx.simulate_mouse_down(inside, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(inside, MouseButton::Left, Default::default());
+        settle(cx);
+        let entered = doc.read_with(cx, |d, _| {
+            matches!(
+                d.live_editable.as_ref().map(|e| &e.target),
+                Some(live::Target::Cell { .. })
+            )
+        });
+        assert!(entered, "expected to enter table first");
+
+        // In a single update (before any redraw of the newly opened paragraph),
+        // clicking outside MUST clear stale table cell hits and stay in the
+        // paragraph when the next-frame placement callback runs.
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| {
+                d.live_press = Some(outside);
+                d.live_click(outside, window, cx);
+                assert_eq!(
+                    d.live_editable.as_ref().map(|e| e.target.clone()),
+                    Some(live::Target::Paragraph),
+                    "live_click must open the outside paragraph"
+                );
+                assert!(
+                    d.live_editor.read(cx).locate_hit(outside).is_none(),
+                    "stale table cell geometry must not survive set_value"
+                );
+            });
+
+            window.simulate_next_frame(cx);
+
+            assert_eq!(
+                doc.read(cx)
+                    .live_editable
+                    .as_ref()
+                    .map(|e| e.target.clone()),
+                Some(live::Target::Paragraph),
+                "next-frame callback must not bounce back into the table"
+            );
+        });
+
+        // Delivering subsequent draws/frames keeps editing in the paragraph.
+        settle(cx);
+        let final_target = doc.read_with(cx, |d, _| {
+            d.live_editable.as_ref().map(|e| e.target.clone())
+        });
+        assert_eq!(
+            final_target,
+            Some(live::Target::Paragraph),
+            "must remain in the paragraph after layout settles"
+        );
     }
 }

@@ -993,6 +993,30 @@ settings.links.same_tab:
   es: "La misma pestaña"
   zh-CN: "同一标签页"
   ja: "同じタブ"
+settings.math.overflow_description:
+  en: "Scale wide display formulas to fit the column, or keep their full size with a horizontal scrollbar underneath."
+  fr: "Réduire les grandes formules pour les adapter à la colonne ou conserver leur taille réelle avec une barre de défilement horizontale en dessous."
+  es: "Escalar las fórmulas anchas al ancho de la columna o mantener su tamaño original con una barra de desplazamiento horizontal debajo."
+  zh-CN: "过长的块公式可按列宽自动缩放，或保持原始大小并在公式下方显示水平滚动条左右滑动查看。"
+  ja: "幅の広いブロック数式を列幅に合わせて縮小するか、元のサイズのまま下に横スクロールバーを表示します。"
+settings.math.overflow_scale:
+  en: "Scale to fit"
+  fr: "Adapter"
+  es: "Escalar"
+  zh-CN: "缩放比率"
+  ja: "縮小表示"
+settings.math.overflow_scroll:
+  en: "Horizontal scroll"
+  fr: "Défilement"
+  es: "Desplazamiento"
+  zh-CN: "水平滚动条"
+  ja: "横スクロール"
+settings.math.overflow_title:
+  en: "Wide formulas"
+  fr: "Formules larges"
+  es: "Fórmulas anchas"
+  zh-CN: "长公式显示模式"
+  ja: "長い数式の表示"
 settings.numbers.description:
   en: "Number the lines in the editor."
   fr: "Numéroter les lignes dans l’éditeur."

@@ -55,7 +55,7 @@ use crate::{
     pdf::{self, Paper},
     rich_copy,
     session::{self, DiskStamp, Session, SessionDocument, WindowPlacement},
-    settings::{Appearance, Layout, LinkPlacement, clamp_font_size},
+    settings::{Appearance, Layout, LinkPlacement, MathOverflow, clamp_font_size},
     spell,
     themes::{self, AppSettings},
 };
@@ -1978,6 +1978,50 @@ pub fn open_settings(window: &mut Window, cx: &mut App) {
                     |settings, on| settings.line_numbers = on,
                     cx,
                 ))
+                .child(
+                    h_flex()
+                        .gap_4()
+                        .py_2()
+                        .justify_between()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(tr!("settings.math.overflow_title")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tr!("settings.math.overflow_description")),
+                                ),
+                        )
+                        .child(
+                            RadioGroup::horizontal("math-overflow")
+                                .flex_none()
+                                .child(tr!("settings.math.overflow_scale"))
+                                .child(tr!("settings.math.overflow_scroll"))
+                                .selected_index(Some(match settings.math_overflow {
+                                    MathOverflow::Scale => 0,
+                                    MathOverflow::Scroll => 1,
+                                }))
+                                .on_click(|ix, _, cx| {
+                                    let mode = if *ix == 0 {
+                                        MathOverflow::Scale
+                                    } else {
+                                        MathOverflow::Scroll
+                                    };
+                                    AppSettings::update(cx, |settings| {
+                                        settings.math_overflow = mode
+                                    });
+                                }),
+                        ),
+                )
                 .child(section(tr!("settings.section.syntax")))
                 .child(syntax_colors_section(&settings.syntax_colors, cx))
                 .child(section(tr!("settings.section.links")))

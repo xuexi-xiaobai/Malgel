@@ -292,6 +292,8 @@ impl LiveEditor {
         self.origin = origin;
         self.generation = generation;
         self.frame = frame;
+        self.cells.clear();
+        self.cell_geometry.clear();
         self.companions.clear();
         self.object_companions.clear();
         self.mode = mode;
@@ -418,9 +420,11 @@ impl LiveEditor {
         if let Some((geometry, display)) = &self.drawn {
             candidates.push(Candidate::Leaf(geometry, display, self.origin));
         }
-        for cell in &self.cells {
-            if let Some(geometry) = self.cell_geometry.get(&cell.key) {
-                candidates.push(Candidate::Leaf(geometry, &cell.display, cell.start));
+        if matches!(self.frame, Frame::Table(_)) {
+            for cell in &self.cells {
+                if let Some(geometry) = self.cell_geometry.get(&cell.key) {
+                    candidates.push(Candidate::Leaf(geometry, &cell.display, cell.start));
+                }
             }
         }
         for (start, (geometry, display)) in &self.companions {
@@ -1567,7 +1571,7 @@ impl Render for LiveEditor {
                     f32::from(window.text_style().font_size.to_pixels(window.rem_size()));
                 let max_width = crate::html_inline::column_width().max(200.);
                 let preview = crate::preview_ext::render_math_preview_popover(
-                    &tex, style, &cache, font_size, max_width, cx,
+                    &tex, style, &cache, font_size, max_width, window, cx,
                 );
                 Some(
                     deferred(

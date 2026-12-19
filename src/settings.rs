@@ -30,6 +30,17 @@ pub enum Appearance {
     Dark,
 }
 
+/// How wide display math formulas are laid out when wider than the column.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MathOverflow {
+    /// Scale wide formulas down to fit the column width (default).
+    #[default]
+    Scale,
+    /// Keep formulas at natural size with a horizontal scrollbar underneath.
+    Scroll,
+}
+
 /// Which panes the workspace shows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -149,6 +160,8 @@ pub struct Settings {
     pub skipped_version: Option<String>,
     /// Markdown syntax coloring in the plain editor and math colors in Live Preview.
     pub syntax_colors: SyntaxColors,
+    /// How wide display math formulas handle horizontal overflow.
+    pub math_overflow: MathOverflow,
 
     /// Hide everything but the text, dimming all but the current paragraph.
     /// Lasts until turned off or Malgel quits.
@@ -181,6 +194,7 @@ impl Default for Settings {
             check_for_updates: true,
             skipped_version: None,
             syntax_colors: SyntaxColors::default(),
+            math_overflow: MathOverflow::default(),
             focus_mode: false,
         }
     }
@@ -281,6 +295,7 @@ mod tests {
         assert!(settings.restore_session);
         assert_eq!(settings.open_links_in, LinkPlacement::NewTab);
         assert!(settings.confirm_web_links);
+        assert_eq!(settings.math_overflow, MathOverflow::Scale);
     }
 
     #[test]

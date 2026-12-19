@@ -175,7 +175,7 @@ fn to_line_end(source: &str, range: Range<usize>) -> Range<usize> {
 
 /// What lines continuing the text at `start` begin with: the line's `>`
 /// marks, and spaces for the rest (a list marker's width).
-fn line_prefix(source: &str, start: usize) -> String {
+pub(crate) fn line_prefix(source: &str, start: usize) -> String {
     source[line_start(source, start)..start]
         .chars()
         .map(|ch| if ch == '>' { '>' } else { ' ' })
@@ -949,7 +949,7 @@ impl MarkdownPlugin for LiveBlockPlugin {
 /// Strip blockquote markers or list continuation indentation from lines after
 /// the first so a sibling node extracted from a list or quote parses cleanly
 /// in a nested preview view.
-fn clean_companion_markdown(source: &str, indent: usize, in_quote: bool) -> String {
+pub(crate) fn clean_companion_markdown(source: &str, indent: usize, in_quote: bool) -> String {
     let mut out = String::with_capacity(source.len());
     for (ix, line) in source.split_inclusive('\n').enumerate() {
         if ix == 0 {
