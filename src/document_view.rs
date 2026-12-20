@@ -16,9 +16,10 @@ use gpui_kit::{
     MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString,
     Styled as _, Subscription, Task, Window,
     base::{
-        TextView, TextViewState,
+        GlobalState, TextView, TextViewState,
         input::{Diagnostic, DiagnosticSeverity},
     },
+    canvas,
     component::{
         ActiveTheme as _, ElementExt as _, RopeExt as _,
         clipboard::Clipboard,
@@ -45,13 +46,14 @@ use crate::{
     live_editor::{Hit, LiveEditor, LiveEditorEvent, Placement},
     preview_ext,
     session::{self, DiskStamp, Recovery},
-    settings::{Layout, SyntaxColors, parse_hex_color},
+    settings::{
+        DEFAULT_COLUMN_WIDTH_REMS, Layout, MIN_COLUMN_WIDTH_REMS, SyntaxColors,
+        clamp_column_width_rems, parse_hex_color,
+    },
     smart_edit, spell,
     themes::AppSettings,
 };
 
-/// Widest the text column grows before extra width becomes margin.
-const READABLE_WIDTH_REMS: f32 = 46.;
 /// How long typing must pause before statistics and the outline refresh.
 const ANALYSIS_DEBOUNCE: Duration = Duration::from_millis(120);
 /// How long typing must pause before spelling is checked again.
@@ -206,6 +208,16 @@ impl LiveIndex {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ColumnDrag {
+    /// `-1.0` for the left edge handle, `+1.0` for the right edge handle.
+    side: f32,
+    start_x: Pixels,
+    start_width_px: Pixels,
+    pane_width: Pixels,
+    current_rems: f32,
+}
+
 pub struct DocumentView {
     editor: Entity<EditorState>,
     preview: Entity<TextViewState>,
@@ -295,6 +307,9 @@ pub struct DocumentView {
     /// Measured widths used to center the text column.
     editor_width: Pixels,
     preview_width: Pixels,
+    /// In-flight symmetric text-column width drag (persisted on mouse release).
+    column_drag: Option<ColumnDrag>,
+    last_layout: Layout,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -429,6 +444,12 @@ impl DocumentView {
             live_rows: None,
             editor_width: px(0.),
             preview_width: px(0.),
+            column_drag: None,
+            last_layout: if settings.focus_mode {
+                Layout::Editor
+            } else {
+                settings.layout
+            },
             _subscriptions: subscriptions,
         };
         this.load_text(text, path, line_ending, window, cx);
@@ -715,6 +736,15 @@ impl DocumentView {
 
     fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = AppSettings::get(cx).clone();
+        let effective_layout = if settings.focus_mode {
+            Layout::Editor
+        } else {
+            settings.layout
+        };
+        if effective_layout != self.last_layout {
+            self.last_layout = effective_layout;
+            self.column_drag = None;
+        }
         if Self::is_live(cx) && self.live_editable.is_none() {
             let caret = self.editor.read(cx).cursor();
             self.live_open_at(caret, window, cx);
@@ -1744,6 +1774,10 @@ impl DocumentView {
             live_log(format_args!("[live_click] bail: control_press"));
             return;
         }
+        if preview_ext::take_scrollbar_clicked() {
+            live_log(format_args!("[live_click] bail: scrollbar_clicked"));
+            return;
+        }
         if crate::links::take_link_clicked() {
             // Keep typing where the caret was after following the link (or
             // after the dialog asking first, which gives focus back on
@@ -2481,12 +2515,16 @@ impl DocumentView {
 
     fn render_editor(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let document = cx.weak_entity();
-        let inset = column_inset(self.pane_width(self.editor_width, window, cx), cx);
+        let pane_width = self.pane_width(self.editor_width, window, cx);
+        let width_rems = self.column_width_rems(cx);
+        let inset = column_inset(pane_width, width_rems, cx);
         let focus_mode = AppSettings::get(cx).focus_mode;
+        let measured = !self.is_split(cx) || self.editor_width > px(0.);
         let (menu_document, paste_document) = (document.clone(), document.clone());
         div()
             .id("editor-pane")
             .size_full()
+            .relative()
             .bg(cx.theme().background)
             .font_family(cx.theme().mono_font_family.clone())
             // The margins beside the text column belong to the editor too:
@@ -2563,6 +2601,7 @@ impl DocumentView {
                             .unwrap_or(false)
                     }),
             )
+            .child(self.render_column_handles("editor", pane_width, inset, measured, cx))
             .on_prepaint(move |bounds, _, cx| {
                 // Notifying mid-frame can be lost; update once the frame is done.
                 cx.defer(move |cx| {
@@ -2581,7 +2620,9 @@ impl DocumentView {
         let base_dir = self.dir().map(Arc::<Path>::from);
         self.preview_env.set_base_dir(base_dir.clone());
         let pane_width = self.pane_width(self.preview_width, window, cx);
-        let inset = column_inset(pane_width, cx);
+        let width_rems = self.column_width_rems(cx);
+        let inset = column_inset(pane_width, width_rems, cx);
+        let measured = !self.is_split(cx) || self.preview_width > px(0.);
         crate::html_inline::set_column_width(f32::from(pane_width - inset * 2.));
         let is_empty = self.source.trim().is_empty();
 
@@ -2696,6 +2737,7 @@ impl DocumentView {
                     });
                 });
             })
+            .child(self.render_column_handles("preview", pane_width, inset, measured, cx))
     }
 
     /// Live Preview: the preview, editing in place. Keys at the edges of the
@@ -2704,14 +2746,31 @@ impl DocumentView {
     fn render_live(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = if self.source.trim().is_empty() {
             // No blocks for the editor to stand in for.
-            let inset = column_inset(self.pane_width(self.preview_width, window, cx), cx);
+            let document = cx.weak_entity();
+            let pane_width = self.pane_width(self.preview_width, window, cx);
+            let width_rems = self.column_width_rems(cx);
+            let inset = column_inset(pane_width, width_rems, cx);
+            let measured = self.preview_width > px(0.) || !self.is_split(cx);
+            crate::html_inline::set_column_width(f32::from(pane_width - inset * 2.));
             div()
+                .relative()
                 .size_full()
                 .bg(cx.theme().background)
                 .pl(inset)
                 .pr(inset)
                 .py_8()
                 .child(self.live_editor.clone())
+                .child(self.render_column_handles("live-empty", pane_width, inset, measured, cx))
+                .on_prepaint(move |bounds, _, cx| {
+                    cx.defer(move |cx| {
+                        _ = document.update(cx, |this, cx| {
+                            if (this.preview_width - bounds.size.width).abs() >= px(1.) {
+                                this.preview_width = bounds.size.width;
+                                cx.notify();
+                            }
+                        });
+                    });
+                })
                 .into_any_element()
         } else {
             self.render_preview(window, cx).into_any_element()
@@ -2809,6 +2868,10 @@ impl DocumentView {
                 if event.button != MouseButton::Left {
                     return;
                 }
+                if this.column_drag.is_some() {
+                    this.live_press = None;
+                    return;
+                }
                 let editor = this.live_editor.read(cx);
                 let inside = editor.contains(event.position);
                 let bounds = editor.debug_bounds();
@@ -2829,6 +2892,10 @@ impl DocumentView {
                 if event.button != MouseButton::Left {
                     return;
                 }
+                if this.column_drag.is_some() {
+                    this.live_press = None;
+                    return;
+                }
                 live_log(format_args!(
                     "[live_up] pos={:?} press={:?}",
                     event.position, this.live_press
@@ -2845,6 +2912,151 @@ impl DocumentView {
                 });
             }))
             .child(content)
+    }
+
+    fn is_split(&self, cx: &App) -> bool {
+        let settings = AppSettings::get(cx);
+        settings.layout == Layout::Split && !settings.focus_mode
+    }
+
+    fn column_width_rems(&self, cx: &App) -> f32 {
+        self.column_drag.as_ref().map_or_else(
+            || AppSettings::get(cx).readable_width_rems,
+            |drag| drag.current_rems,
+        )
+    }
+
+    /// Slim drag handles along both outer edges of the centered text column.
+    /// Uses `block_mouse_except_scroll` so margin wheel scrolling still reaches
+    /// the pane below, and double-clicking resets to the default width.
+    fn render_column_handles(
+        &self,
+        scope: &'static str,
+        pane_width: Pixels,
+        inset: Pixels,
+        measured: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let rem = cx.theme().font_size;
+        let visible = measured && pane_width > rem * (MIN_COLUMN_WIDTH_REMS + 4.);
+        let dragging = self.column_drag.is_some();
+        let accent = cx.theme().primary;
+        let handle = |side_ix: usize, side: f32| {
+            let line_opacity = if dragging { 0.65 } else { 0. };
+            div()
+                .id((scope, side_ix))
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(10.))
+                .map(|this| {
+                    let offset = (inset - px(5.)).max(px(0.));
+                    if side < 0. {
+                        this.left(offset)
+                    } else {
+                        this.right(offset)
+                    }
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_col_resize()
+                .block_mouse_except_scroll()
+                .child(div().w(px(2.)).h_full().bg(accent.opacity(line_opacity)))
+                .when(!dragging, |this| {
+                    this.hover(move |style| style.bg(accent.opacity(0.18)))
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.live_press = None;
+                        GlobalState::suppress_text_selection(cx);
+                        if event.click_count >= 2 {
+                            this.column_drag = None;
+                            AppSettings::update(cx, |settings| {
+                                settings.readable_width_rems = DEFAULT_COLUMN_WIDTH_REMS;
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                        let rem = cx.theme().font_size;
+                        let start_width_px = (pane_width - inset * 2.).max(px(0.));
+                        let current_rems = if rem > px(0.) {
+                            clamp_column_width_rems(f32::from(start_width_px) / f32::from(rem))
+                        } else {
+                            DEFAULT_COLUMN_WIDTH_REMS
+                        };
+                        this.column_drag = Some(ColumnDrag {
+                            side,
+                            start_x: event.position.x,
+                            start_width_px,
+                            pane_width,
+                            current_rems,
+                        });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+        };
+        div().absolute().inset_0().when(visible, |this| {
+            this.child(handle(0, -1.)).child(handle(1, 1.))
+        })
+    }
+
+    /// Window-level move/up tracking for an active text-column resize drag.
+    fn render_column_drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let document = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let move_doc = document.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if !phase.capture() {
+                        return;
+                    }
+                    let pressed_left = event.pressed_button == Some(MouseButton::Left);
+                    let pos_x = event.position.x;
+                    _ = move_doc.update(cx, |this, cx| {
+                        let Some(drag) = this.column_drag.as_mut() else {
+                            return;
+                        };
+                        if !pressed_left {
+                            let rems = drag.current_rems;
+                            this.column_drag = None;
+                            AppSettings::update(cx, |settings| {
+                                settings.readable_width_rems = rems;
+                            });
+                            cx.notify();
+                            return;
+                        }
+                        let rem = cx.theme().font_size;
+                        let next_rems = compute_dragged_column_rems(drag, pos_x, rem);
+                        if (drag.current_rems - next_rems).abs() >= 0.05 {
+                            drag.current_rems = next_rems;
+                            cx.notify();
+                        }
+                    });
+                });
+                let up_doc = document.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if !phase.capture() || event.button != MouseButton::Left {
+                        return;
+                    }
+                    _ = up_doc.update(cx, |this, cx| {
+                        if let Some(drag) = this.column_drag.take() {
+                            this.live_press = None;
+                            AppSettings::update(cx, |settings| {
+                                settings.readable_width_rems = drag.current_rems;
+                            });
+                            cx.notify();
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
     }
 
     /// A pane fills the view unless the editor and preview share it, in
@@ -2888,7 +3100,7 @@ impl Render for DocumentView {
         } else {
             settings.layout
         };
-        match layout {
+        let body = match layout {
             Layout::Editor => self.render_editor(window, cx).into_any_element(),
             Layout::Preview => self.render_preview(window, cx).into_any_element(),
             Layout::Live => self.render_live(window, cx).into_any_element(),
@@ -2904,7 +3116,15 @@ impl Render for DocumentView {
                         .child(self.render_preview(window, cx)),
                 )
                 .into_any_element(),
-        }
+        };
+        div()
+            .relative()
+            .size_full()
+            .child(body)
+            .when(self.column_drag.is_some(), |this| {
+                this.child(self.render_column_drag_tracker(cx))
+            })
+            .into_any_element()
     }
 }
 
@@ -3060,11 +3280,22 @@ fn floor_char_boundary(text: &str, offset: usize) -> usize {
 
 /// Horizontal inset that keeps text within a readable column, centered in a
 /// pane of `width`, but never tighter than the standard pane padding.
-fn column_inset(width: Pixels, cx: &App) -> Pixels {
+fn column_inset(width: Pixels, width_rems: f32, cx: &App) -> Pixels {
     let rem = cx.theme().font_size;
     let min = rem * 1.5;
-    let column = rem * READABLE_WIDTH_REMS;
+    let column = rem * width_rems;
     ((width - column) / 2.).max(min)
+}
+
+fn compute_dragged_column_rems(drag: &ColumnDrag, pointer_x: Pixels, rem: Pixels) -> f32 {
+    if rem <= px(0.) {
+        return DEFAULT_COLUMN_WIDTH_REMS;
+    }
+    let max_w = (drag.pane_width - rem * 3.).max(px(0.));
+    let min_w = (rem * MIN_COLUMN_WIDTH_REMS).min(max_w);
+    let next_w =
+        (drag.start_width_px + (pointer_x - drag.start_x) * (2. * drag.side)).clamp(min_w, max_w);
+    clamp_column_width_rems(f32::from(next_w) / f32::from(rem))
 }
 
 /// Write Live Preview click diagnostics when `MALGEL_DEBUG_LIVE` is set.
@@ -3113,6 +3344,38 @@ mod tests {
     fn links_use_forward_slashes() {
         let path = Path::new("assets").join("shots").join("a b.png");
         assert_eq!(link_path(&path), "assets/shots/a b.png");
+    }
+
+    #[test]
+    fn column_drag_is_symmetric_and_starts_from_visible_width() {
+        let rem = px(16.);
+        // Wide pane: dragging right edge outward by 40px widens by 80px (+5rem).
+        let right = ColumnDrag {
+            side: 1.,
+            start_x: px(1000.),
+            start_width_px: px(736.),
+            pane_width: px(1400.),
+            current_rems: 46.,
+        };
+        assert_eq!(compute_dragged_column_rems(&right, px(1040.), rem), 51.);
+        // Left edge outward by 40px produces the exact same widening.
+        let left = ColumnDrag { side: -1., ..right };
+        assert_eq!(compute_dragged_column_rems(&left, px(960.), rem), 51.);
+        // Narrow pane: starting from clamped visible width shrinks immediately.
+        let narrow = ColumnDrag {
+            side: 1.,
+            start_x: px(476.),
+            start_width_px: px(452.),
+            pane_width: px(500.),
+            current_rems: 28.25,
+        };
+        assert_eq!(compute_dragged_column_rems(&narrow, px(466.), rem), 27.);
+        // Never shrinks below 20rem or exceeds pane minus 3rem margins.
+        assert_eq!(
+            compute_dragged_column_rems(&narrow, px(0.), rem),
+            MIN_COLUMN_WIDTH_REMS
+        );
+        assert_eq!(compute_dragged_column_rems(&narrow, px(900.), rem), 28.25);
     }
 
     #[test]

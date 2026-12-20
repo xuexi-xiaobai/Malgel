@@ -6,7 +6,7 @@ use gpui_kit::{
     px,
 };
 
-use crate::settings::{Appearance, Settings, clamp_font_size};
+use crate::settings::{Appearance, Settings, clamp_column_width_rems, clamp_font_size};
 
 /// Theme sets shipped in the binary, from the GPUI Kit theme collection.
 const BUNDLED_THEMES: &[&str] = &[
@@ -35,6 +35,7 @@ impl AppSettings {
         let mut settings = Self::get(cx).clone();
         f(&mut settings);
         settings.font_size = clamp_font_size(settings.font_size);
+        settings.readable_width_rems = clamp_column_width_rems(settings.readable_width_rems);
         if &settings == Self::get(cx) {
             return;
         }

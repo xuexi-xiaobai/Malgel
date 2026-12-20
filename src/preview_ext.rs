@@ -8,20 +8,22 @@ use std::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{
-    AnyElement, App, FontWeight, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    ObjectFit, ParentElement as _, Rgba, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, WeakEntity, Window,
+    AnyElement, App, FontWeight, HitboxBehavior, Hsla, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Rgba,
+    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, WeakEntity, Window,
     base::{InteractiveElementExt as _, TextViewState},
+    canvas,
     component::{
         ActiveTheme as _, Icon, Sizable as _,
         button::Button,
         h_flex,
-        scroll::{ScrollableMask, Scrollbar, ScrollbarMode},
+        scroll::{Scrollbar, ScrollbarMode},
         text::{
             InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode,
             MarkdownParseContext, MarkdownPlugin, markdown_ast::Node,
@@ -789,6 +791,74 @@ pub(crate) fn math_dimensions(
     }
 }
 
+/// How long a plain mouse wheel stays guarded after hitting the left or right
+/// edge of a wide formula, absorbing overshoot notches before scrolling the
+/// document vertically.
+const MATH_EDGE_HOLD: Duration = Duration::from_millis(300);
+
+static SCROLLBAR_CLICKED: AtomicBool = AtomicBool::new(false);
+
+/// Return whether a press landed on a formula's horizontal scrollbar strip
+/// since the last check, clearing the flag so Live Preview won't treat a short
+/// thumb/track click as entering edit mode.
+pub(crate) fn take_scrollbar_clicked() -> bool {
+    SCROLLBAR_CLICKED.swap(false, Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WheelAction {
+    ScrollTo(Pixels),
+    Absorb,
+    PassThrough,
+}
+
+#[derive(Default)]
+struct MathWheelGuard {
+    /// Direction (`-1` = toward left/start, `+1` = toward right/end) and expiry
+    /// of the edge hold armed when a real horizontal scroll lands on an edge.
+    /// Absorbed ticks never extend the deadline.
+    edge_hold: Option<(i8, Instant)>,
+}
+
+impl MathWheelGuard {
+    fn handle(
+        &mut self,
+        current: Pixels,
+        max: Pixels,
+        delta_y: Pixels,
+        now: Instant,
+    ) -> WheelAction {
+        if max <= px(0.) {
+            self.edge_hold = None;
+            return WheelAction::PassThrough;
+        }
+        let clamped = current.clamp(-max, px(0.));
+        let next = (clamped + delta_y).clamp(-max, px(0.));
+        let dir = if delta_y < px(0.) { 1i8 } else { -1i8 };
+        if next != clamped {
+            if next <= -max || next >= px(0.) {
+                self.edge_hold = Some((dir, now + MATH_EDGE_HOLD));
+            } else {
+                self.edge_hold = None;
+            }
+            return WheelAction::ScrollTo(next);
+        }
+        if self
+            .edge_hold
+            .is_some_and(|(hold_dir, until)| hold_dir == dir && now < until)
+        {
+            return WheelAction::Absorb;
+        }
+        if self
+            .edge_hold
+            .is_some_and(|(hold_dir, until)| hold_dir == dir && now >= until)
+        {
+            self.edge_hold = None;
+        }
+        WheelAction::PassThrough
+    }
+}
+
 /// Render a formula image centered when it fits, or left-aligned inside a
 /// horizontally scrollable box with a persistent scrollbar right below it.
 fn render_math_overflow_box(
@@ -821,48 +891,114 @@ fn render_math_overflow_box(
         .use_keyed_state(scroll_id.clone(), cx, |_, _| ScrollHandle::default())
         .read(cx)
         .clone();
+    let guard_state = window.use_keyed_state(
+        SharedString::from(format!("{id}-wheel-guard")),
+        cx,
+        |_, _| MathWheelGuard::default(),
+    );
+    let wheel_handle = scroll_handle.clone();
+    let wheel_overlay = canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let view_id = window.current_view();
+            let line_height = window.line_height();
+            let hitbox_id = hitbox.id;
+            let scroll_handle = wheel_handle.clone();
+            let guard_state = guard_state.clone();
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                if !phase.capture() || !hitbox_id.should_handle_scroll(window) {
+                    return;
+                }
+                let ScrollDelta::Lines(lines) = event.delta else {
+                    return;
+                };
+                if lines.x != 0. || lines.y == 0. || !lines.y.is_finite() {
+                    return;
+                }
+                let delta_y = event.delta.pixel_delta(line_height).y;
+                let max = scroll_handle.max_offset().x.max(px(0.));
+                let current = scroll_handle.offset().x;
+                let action = guard_state.update(cx, |guard, _| {
+                    guard.handle(current, max, delta_y, Instant::now())
+                });
+                match action {
+                    WheelAction::ScrollTo(next) => {
+                        let mut offset = scroll_handle.offset();
+                        offset.x = next;
+                        scroll_handle.set_offset(offset);
+                        cx.notify(view_id);
+                        cx.stop_propagation();
+                    }
+                    WheelAction::Absorb => {
+                        cx.stop_propagation();
+                    }
+                    WheelAction::PassThrough => {}
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0();
+    let scrollbar_guard = canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let hitbox_id = hitbox.id;
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                if phase.capture()
+                    && event.button == MouseButton::Left
+                    && hitbox_id.is_hovered(window)
+                {
+                    SCROLLBAR_CLICKED.store(true, Ordering::Relaxed);
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0();
     v_flex()
+        .relative()
         .w_full()
         .gap_1()
         .child(
+            // Left-aligned when scrolling horizontally so the left edge
+            // of a wide equation is never clipped by flexbox centering.
             div()
-                .relative()
+                .id(scroll_id)
                 .w_full()
+                .overflow_x_scroll()
+                .lock_scroll_axis()
+                .track_scroll(&scroll_handle)
                 .child(
-                    // Left-aligned when scrolling horizontally so the left edge
-                    // of a wide equation is never clipped by flexbox centering.
                     div()
-                        .id(scroll_id)
-                        .w_full()
-                        .overflow_x_scroll()
-                        .lock_scroll_axis()
-                        .track_scroll(&scroll_handle)
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(w))
-                                .child(math_image_sized(math, w, h)),
-                        ),
-                )
-                .child(ScrollableMask::vertical_wheel(&scroll_handle)),
+                        .flex_none()
+                        .w(px(w))
+                        .child(math_image_sized(math, w, h)),
+                ),
         )
         .child(
             // Keep the scrollbar in its own strip below the formula and bind
             // its viewport to this strip so it never overlays subscripts or
             // underbraces.
-            div().relative().w_full().h(px(18.)).child(
-                Scrollbar::horizontal(&scroll_handle)
-                    .id(SharedString::from(format!("{id}-sb")))
-                    .mode(ScrollbarMode::Always)
-                    .viewport_from_layout(),
-            ),
+            div()
+                .relative()
+                .w_full()
+                .h(px(18.))
+                .child(scrollbar_guard)
+                .child(
+                    Scrollbar::horizontal(&scroll_handle)
+                        .id(SharedString::from(format!("{id}-sb")))
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                ),
         )
+        .child(wheel_overlay)
         .into_any_element()
 }
 
 /// Floating rendered formula preview shown beneath an expanded formula while
 /// editing it in Live Preview (styled like Typora's math preview popover).
 pub(crate) fn render_math_preview_popover(
+    instance_key: usize,
     tex: &str,
     style: MathStyle,
     cache: &MathCache,
@@ -912,7 +1048,10 @@ pub(crate) fn render_math_preview_popover(
                 div()
                     .w(px(content_max_w))
                     .child(render_math_overflow_box(
-                        SharedString::from(format!("math-popover-{}", content_hash(tex))),
+                        SharedString::from(format!(
+                            "math-popover-{instance_key}-{}",
+                            content_hash(tex)
+                        )),
                         &math,
                         content_max_w,
                         0.55,
@@ -1183,9 +1322,10 @@ impl MarkdownPlugin for BlockMathPlugin {
     }
 
     fn render(&self, node: &MarkdownNode, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let start = node.source_range().map_or(0, |range| range.start);
         match node.data::<MathBlockData>().expect("math node data") {
             MathBlockData::Single(formula) => render_display_math_block(
-                SharedString::from(format!("math-{}", content_hash(&formula.tex))),
+                SharedString::from(format!("math-{start}-{}", content_hash(&formula.tex))),
                 formula,
                 &self.cache,
                 window,
@@ -1201,12 +1341,15 @@ impl MarkdownPlugin for BlockMathPlugin {
                     match part {
                         ParagraphPart::Markdown(md) => {
                             if let Some(extensions) = &extensions {
-                                stack = stack.child(nested_view(
-                                    SharedString::from(format!("math-seg-{key}-{ix}")),
-                                    md.clone().into(),
-                                    extensions.clone(),
-                                    &self.env,
-                                ));
+                                stack = stack.child(
+                                    nested_view(
+                                        SharedString::from(format!("math-seg-{start}-{key}-{ix}")),
+                                        md.clone().into(),
+                                        extensions.clone(),
+                                        &self.env,
+                                    )
+                                    .selectable(false),
+                                );
                             } else {
                                 stack = stack.child(div().w_full().child(md.clone()));
                             }
@@ -1218,7 +1361,7 @@ impl MarkdownPlugin for BlockMathPlugin {
                             };
                             stack = stack.child(render_display_math_block(
                                 SharedString::from(format!(
-                                    "math-seg-{key}-{ix}-{}",
+                                    "math-seg-{start}-{key}-{ix}-{}",
                                     content_hash(tex)
                                 )),
                                 &formula,
@@ -2097,5 +2240,85 @@ mod tests {
         dark.dark = true;
         assert_eq!(hash_value(&light), hash_value(&light.clone()));
         assert_ne!(hash_value(&light), hash_value(&dark));
+    }
+
+    #[test]
+    fn math_wheel_guard_holds_at_edge_without_extending() {
+        let mut guard = MathWheelGuard::default();
+        let t0 = Instant::now();
+
+        // Already at left edge with no recent move: pass straight through.
+        assert_eq!(
+            guard.handle(px(0.), px(200.), px(40.), t0),
+            WheelAction::PassThrough
+        );
+
+        // Scroll right into the middle, then land on the right edge (-200).
+        assert_eq!(
+            guard.handle(px(0.), px(200.), px(-120.), t0),
+            WheelAction::ScrollTo(px(-120.))
+        );
+        assert_eq!(
+            guard.handle(
+                px(-120.),
+                px(200.),
+                px(-120.),
+                t0 + Duration::from_millis(50)
+            ),
+            WheelAction::ScrollTo(px(-200.))
+        );
+
+        // Overshoot ticks inside 300ms are absorbed without extending expiry.
+        assert_eq!(
+            guard.handle(
+                px(-200.),
+                px(200.),
+                px(-40.),
+                t0 + Duration::from_millis(200)
+            ),
+            WheelAction::Absorb
+        );
+        assert_eq!(
+            guard.handle(
+                px(-200.),
+                px(200.),
+                px(-40.),
+                t0 + Duration::from_millis(340)
+            ),
+            WheelAction::Absorb
+        );
+
+        // Reversing direction responds immediately even during the edge hold.
+        assert_eq!(
+            guard.handle(
+                px(-200.),
+                px(200.),
+                px(40.),
+                t0 + Duration::from_millis(345)
+            ),
+            WheelAction::ScrollTo(px(-160.))
+        );
+
+        // Land on the right edge again and verify expiry releases after 300ms.
+        let t1 = t0 + Duration::from_millis(400);
+        assert_eq!(
+            guard.handle(px(-160.), px(200.), px(-80.), t1),
+            WheelAction::ScrollTo(px(-200.))
+        );
+        assert_eq!(
+            guard.handle(
+                px(-200.),
+                px(200.),
+                px(-40.),
+                t1 + Duration::from_millis(300)
+            ),
+            WheelAction::PassThrough
+        );
+
+        // No overflow always passes through and clears any stale hold.
+        assert_eq!(
+            guard.handle(px(0.), px(0.), px(-40.), t1),
+            WheelAction::PassThrough
+        );
     }
 }

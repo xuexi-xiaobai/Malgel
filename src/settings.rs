@@ -8,6 +8,9 @@ const RECENT_LIMIT: usize = 10;
 pub const DEFAULT_FONT_SIZE: f32 = 16.;
 pub const MIN_FONT_SIZE: f32 = 12.;
 pub const MAX_FONT_SIZE: f32 = 24.;
+pub const DEFAULT_COLUMN_WIDTH_REMS: f32 = 46.;
+pub const MIN_COLUMN_WIDTH_REMS: f32 = 20.;
+pub const MAX_COLUMN_WIDTH_REMS: f32 = 160.;
 
 /// Where a document opened from a link in the preview goes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +165,8 @@ pub struct Settings {
     pub syntax_colors: SyntaxColors,
     /// How wide display math formulas handle horizontal overflow.
     pub math_overflow: MathOverflow,
+    /// Preferred readable column width in rems (dragged from the margins).
+    pub readable_width_rems: f32,
 
     /// Hide everything but the text, dimming all but the current paragraph.
     /// Lasts until turned off or Malgel quits.
@@ -195,6 +200,7 @@ impl Default for Settings {
             skipped_version: None,
             syntax_colors: SyntaxColors::default(),
             math_overflow: MathOverflow::default(),
+            readable_width_rems: DEFAULT_COLUMN_WIDTH_REMS,
             focus_mode: false,
         }
     }
@@ -212,6 +218,7 @@ impl Settings {
             .and_then(|json| serde_json::from_str::<Settings>(&json).ok())
             .unwrap_or_default();
         settings.font_size = clamp_font_size(settings.font_size);
+        settings.readable_width_rems = clamp_column_width_rems(settings.readable_width_rems);
         settings.recent_files.truncate(RECENT_LIMIT);
         let folder = settings.image_folder.trim().trim_matches(['/', '\\']);
         settings.image_folder = if folder.is_empty() || folder.contains("..") {
@@ -250,6 +257,14 @@ pub fn clamp_font_size(size: f32) -> f32 {
         size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
     } else {
         DEFAULT_FONT_SIZE
+    }
+}
+
+pub fn clamp_column_width_rems(width_rems: f32) -> f32 {
+    if width_rems.is_finite() {
+        width_rems.clamp(MIN_COLUMN_WIDTH_REMS, MAX_COLUMN_WIDTH_REMS)
+    } else {
+        DEFAULT_COLUMN_WIDTH_REMS
     }
 }
 
@@ -296,6 +311,7 @@ mod tests {
         assert_eq!(settings.open_links_in, LinkPlacement::NewTab);
         assert!(settings.confirm_web_links);
         assert_eq!(settings.math_overflow, MathOverflow::Scale);
+        assert_eq!(settings.readable_width_rems, DEFAULT_COLUMN_WIDTH_REMS);
     }
 
     #[test]
@@ -321,6 +337,13 @@ mod tests {
     fn font_size_is_clamped() {
         assert_eq!(clamp_font_size(100.), MAX_FONT_SIZE);
         assert_eq!(clamp_font_size(f32::NAN), DEFAULT_FONT_SIZE);
+    }
+
+    #[test]
+    fn column_width_is_clamped() {
+        assert_eq!(clamp_column_width_rems(5.), MIN_COLUMN_WIDTH_REMS);
+        assert_eq!(clamp_column_width_rems(500.), MAX_COLUMN_WIDTH_REMS);
+        assert_eq!(clamp_column_width_rems(f32::NAN), DEFAULT_COLUMN_WIDTH_REMS);
     }
 
     #[test]

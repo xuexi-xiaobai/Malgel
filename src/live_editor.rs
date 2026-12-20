@@ -1638,7 +1638,14 @@ impl Render for LiveEditor {
                     f32::from(window.text_style().font_size.to_pixels(window.rem_size()));
                 let max_width = crate::html_inline::column_width().max(200.);
                 let preview = crate::preview_ext::render_math_preview_popover(
-                    &tex, style, &cache, font_size, max_width, window, cx,
+                    self.origin + range.start,
+                    &tex,
+                    style,
+                    &cache,
+                    font_size,
+                    max_width,
+                    window,
+                    cx,
                 );
                 Some(
                     deferred(

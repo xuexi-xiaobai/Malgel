@@ -885,7 +885,11 @@ impl MarkdownPlugin for LiveBlockPlugin {
             _ => return None,
         };
         let text = cx.node_source(node).unwrap_or_default().to_string();
-        Some(MarkdownNode::new("live-block", part).markdown(text))
+        Some(
+            MarkdownNode::new("live-block", part)
+                .text(text.trim().to_string())
+                .markdown(text),
+        )
     }
 
     fn render(&self, node: &MarkdownNode, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -954,12 +958,15 @@ impl MarkdownPlugin for LiveBlockPlugin {
                 };
                 let content = div()
                     .w_full()
-                    .child(nested_view(
-                        ("live-object", *start),
-                        markdown.clone(),
-                        extensions,
-                        &self.env,
-                    ))
+                    .child(
+                        nested_view(
+                            ("live-object", *start),
+                            markdown.clone(),
+                            extensions,
+                            &self.env,
+                        )
+                        .selectable(false),
+                    )
                     .into_any_element();
                 let (start, end, generation) = (*start, *end, *generation);
                 let editor = editor.downgrade();
@@ -981,6 +988,7 @@ impl MarkdownPlugin for LiveBlockPlugin {
                     extensions,
                     &self.env,
                 )
+                .selectable(false)
                 .into_any_element()
             }
         }
