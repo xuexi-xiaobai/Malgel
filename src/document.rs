@@ -50,15 +50,14 @@ pub fn load(path: &Path) -> io::Result<LoadedText> {
     Ok(LoadedText { text, line_ending })
 }
 
-/// Write `text` to `path` atomically: a temporary sibling file is written and
-/// flushed, then renamed over the target, so a crash never leaves a
-/// half-written document behind.
-pub fn save(path: &Path, text: &str, line_ending: LineEnding) -> io::Result<()> {
-    let contents = match line_ending {
-        LineEnding::CrLf => text.replace('\n', "\r\n"),
-        LineEnding::Lf => text.to_string(),
-    };
-
+/// Atomically write to `path` via a sibling temp file populated by `write`.
+///
+/// The temp file is buffered, flushed, synced, given the target's existing
+/// permissions (if any), and renamed over `path`. On error it is removed.
+pub fn save_with(
+    path: &Path,
+    write: impl FnOnce(&mut io::BufWriter<fs::File>) -> io::Result<()>,
+) -> io::Result<()> {
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -73,9 +72,14 @@ pub fn save(path: &Path, text: &str, line_ending: LineEnding) -> io::Result<()> 
     ));
 
     let result = (|| {
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
+        let mut writer = io::BufWriter::new(fs::File::create(&temp)?);
+        write(&mut writer)?;
+        writer.flush()?;
+        let inner = writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        inner.sync_all()?;
+        drop(inner);
         // Keep the permissions of the file being replaced.
         if let Ok(metadata) = fs::metadata(path) {
             fs::set_permissions(&temp, metadata.permissions())?;
@@ -87,6 +91,26 @@ pub fn save(path: &Path, text: &str, line_ending: LineEnding) -> io::Result<()> 
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Write `text` to `path` atomically: a temporary sibling file is written and
+/// flushed, then renamed over the target, so a crash never leaves a
+/// half-written document behind.
+pub fn save(path: &Path, text: &str, line_ending: LineEnding) -> io::Result<()> {
+    save_with(path, |writer| match line_ending {
+        LineEnding::Lf => writer.write_all(text.as_bytes()),
+        LineEnding::CrLf => {
+            let mut lines = text.split('\n');
+            if let Some(first) = lines.next() {
+                writer.write_all(first.as_bytes())?;
+                for line in lines {
+                    writer.write_all(b"\r\n")?;
+                    writer.write_all(line.as_bytes())?;
+                }
+            }
+            Ok(())
+        }
+    })
 }
 
 /// Whether `path` looks like a Markdown document.
@@ -135,6 +159,23 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "# Title\r\n\r\nEdited\r\n"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn streams_crlf_edge_cases() {
+        let dir = std::env::temp_dir().join(format!("malgel-crlf-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("edge.md");
+        for input in ["", "a", "a\n", "\n\n", "a\nb\nc", "a\r\nb"] {
+            save(&path, input, LineEnding::CrLf).unwrap();
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                input.replace('\n', "\r\n").as_bytes()
+            );
+        }
+        save(&path, "a\nb\n", LineEnding::Lf).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"a\nb\n");
         fs::remove_dir_all(&dir).unwrap();
     }
 

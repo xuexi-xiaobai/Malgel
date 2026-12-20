@@ -42,6 +42,7 @@ const SKIPPED_FOLDERS: &[&str] = &["node_modules", "target", "__pycache__", "ven
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
     name: String,
+    name_lower: String,
     path: PathBuf,
     is_dir: bool,
 }
@@ -903,13 +904,18 @@ fn list(folder: &Path) -> Option<Vec<Entry>> {
             } else {
                 is_markdown_path(&path)
             };
-            keep.then_some(Entry { name, path, is_dir })
+            keep.then(|| Entry {
+                name_lower: name.to_lowercase(),
+                name,
+                path,
+                is_dir,
+            })
         })
         .collect();
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name_lower.cmp(&b.name_lower))
     });
     Some(entries)
 }

@@ -30,14 +30,19 @@ pub struct SyntaxSpan {
     pub kind: SyntaxKind,
 }
 
+/// Collect syntax highlight spans from a pre-parsed Markdown AST and its `source`.
+pub fn scan_ast(root: &Node, source: &str) -> Vec<SyntaxSpan> {
+    let mut out = Vec::new();
+    collect(root, source, &mut out);
+    out
+}
+
 /// Collect syntax highlight spans from `source`.
 pub fn scan(source: &str) -> Vec<SyntaxSpan> {
-    let mut out = Vec::new();
     let Ok(root) = markdown::to_mdast(source, &preview_parse_options()) else {
-        return out;
+        return Vec::new();
     };
-    collect(&root, source, &mut out);
-    out
+    scan_ast(&root, source)
 }
 
 fn span_of(node: &Node) -> Option<Range<usize>> {

@@ -307,6 +307,8 @@ impl LiveEditor {
         self.drawn = None;
         self.bounds = None;
         self.concealed = false;
+        self.blink = None;
+        self.caret_on = false;
         cx.notify();
     }
 
@@ -380,6 +382,8 @@ impl LiveEditor {
     /// until opened again.
     pub fn conceal(&mut self, cx: &mut Context<Self>) {
         self.concealed = true;
+        self.blink = None;
+        self.caret_on = false;
         cx.notify();
     }
 
@@ -757,23 +761,48 @@ impl LiveEditor {
     // ---------------------------------------------------------------------
     // Blinking
 
-    fn show_caret(&mut self, cx: &mut Context<Self>) {
-        self.caret_on = true;
+    /// Cancel the caret blink timer and hide the caret.
+    pub fn stop_blink(&mut self, cx: &mut Context<Self>) {
+        self.blink = None;
+        if self.caret_on {
+            self.caret_on = false;
+            cx.notify();
+        }
+    }
+
+    fn start_blink(&mut self, cx: &mut Context<Self>) {
         let epoch = cx.entity().downgrade();
         self.blink = Some(cx.spawn(async move |_, cx| {
             loop {
                 cx.background_executor().timer(BLINK_INTERVAL).await;
                 let alive = epoch
                     .update(cx, |this, cx| {
+                        if this.concealed {
+                            this.caret_on = false;
+                            this.blink = None;
+                            return false;
+                        }
                         this.caret_on = !this.caret_on;
                         cx.notify();
+                        true
                     })
-                    .is_ok();
+                    .unwrap_or(false);
                 if !alive {
                     break;
                 }
             }
         }));
+    }
+
+    fn show_caret(&mut self, cx: &mut Context<Self>) {
+        if self.concealed {
+            self.blink = None;
+            self.caret_on = false;
+            cx.notify();
+            return;
+        }
+        self.caret_on = true;
+        self.start_blink(cx);
         cx.notify();
     }
 
@@ -1452,6 +1481,15 @@ impl LiveEditor {
 impl Render for LiveEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window) && !self.concealed;
+        if focused {
+            if self.blink.is_none() {
+                self.caret_on = true;
+                self.start_blink(cx);
+            }
+        } else {
+            self.blink = None;
+            self.caret_on = false;
+        }
         let display = if self.concealed {
             Display::new(&self.text, &self.analysis, None)
         } else {

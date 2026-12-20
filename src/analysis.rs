@@ -168,32 +168,36 @@ impl Analysis {
         let stats = Stats::of(source);
         let mut starts = Vec::new();
         let mut outline = Vec::new();
+        let mut syntax_spans = Vec::new();
 
-        if let Ok(Node::Root(root)) = markdown::to_mdast(source, &preview_parse_options()) {
-            for node in &root.children {
-                let Some(position) = node.position() else {
-                    continue;
-                };
-                let line = position.start.line.saturating_sub(1);
-                starts.push(line);
-                if let Node::Heading(heading) = node {
-                    let text = plain_text(&heading.children);
-                    if !text.is_empty() {
-                        outline.push(Heading {
-                            level: heading.depth,
-                            text,
-                            line,
-                        });
+        if let Ok(root_node) = markdown::to_mdast(source, &preview_parse_options()) {
+            if let Node::Root(root) = &root_node {
+                for node in &root.children {
+                    let Some(position) = node.position() else {
+                        continue;
+                    };
+                    let line = position.start.line.saturating_sub(1);
+                    starts.push(line);
+                    if let Node::Heading(heading) = node {
+                        let text = plain_text(&heading.children);
+                        if !text.is_empty() {
+                            outline.push(Heading {
+                                level: heading.depth,
+                                text,
+                                line,
+                            });
+                        }
                     }
                 }
             }
+            syntax_spans = crate::editor_highlight::scan_ast(&root_node, source);
         }
 
         Self {
             stats,
             blocks: BlockIndex::new(starts, stats.lines),
             outline,
-            syntax_spans: crate::editor_highlight::scan(source),
+            syntax_spans,
             content_hash: content_hash(source),
         }
     }

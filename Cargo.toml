@@ -124,3 +124,11 @@ lto = "thin"
 codegen-units = 1
 opt-level = 3
 strip = true
+
+# Local iteration profile: fast incremental builds without touching `release`.
+[profile.fast-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false

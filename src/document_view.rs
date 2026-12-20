@@ -104,6 +104,8 @@ pub struct DocumentView {
     /// Parser configuration for the preview; built once so the preview can
     /// tell that it is unchanged between frames.
     markdown_extensions: gpui_kit::component::text::MarkdownExtensions,
+    /// Strong roots for the preview extension cycle; dropped with the document.
+    _extension_roots: preview_ext::ExtensionRoots,
     /// What the preview's nested views (alerts, HTML sections) need to know
     /// about the document.
     preview_env: Arc<crate::html_block::PreviewEnv>,
@@ -120,8 +122,8 @@ pub struct DocumentView {
     parser_revision: u64,
     /// The document before each step of editing, to undo it, and what
     /// undoing took away, to redo.
-    live_undo: Vec<(String, usize)>,
-    live_redo: Vec<(String, usize)>,
+    live_undo: Vec<(SharedString, usize)>,
+    live_redo: Vec<(SharedString, usize)>,
     /// When typing last happened, and where, to make one undo step of it.
     live_typing: Option<(Instant, usize)>,
     /// Where the last left button press in Live Preview landed.
@@ -262,7 +264,7 @@ impl DocumentView {
 
         let preview_env = Arc::new(crate::html_block::PreviewEnv::default());
         let live_state = Arc::new(live::LiveState::default());
-        let (markdown_extensions, math_cache) =
+        let (markdown_extensions, math_cache, extension_roots) =
             preview_ext::markdown_extensions(&preview, &preview_env, &live_state);
         live_editor.update(cx, |editor, _| {
             editor.set_extensions(markdown_extensions.clone());
@@ -271,6 +273,7 @@ impl DocumentView {
         let mut this = Self {
             editor,
             markdown_extensions,
+            _extension_roots: extension_roots,
             preview_env,
             live_editor,
             live_editable: None,
@@ -561,15 +564,13 @@ impl DocumentView {
         let revision = self.revision;
         self.recovery_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RECOVERY_DEBOUNCE).await;
-            let Ok(Some((id, recovery))) = this.read_with(cx, |this, _| {
+            let Ok(Some((id, path, text, crlf))) = this.read_with(cx, |this, _| {
                 (this.dirty && this.revision == revision).then(|| {
                     (
                         this.recovery_id.clone(),
-                        Recovery {
-                            path: this.path.clone(),
-                            text: this.source.to_string(),
-                            crlf: this.line_ending == LineEnding::CrLf,
-                        },
+                        this.path.clone(),
+                        this.source.clone(),
+                        this.line_ending == LineEnding::CrLf,
                     )
                 })
             }) else {
@@ -577,7 +578,9 @@ impl DocumentView {
             };
             let written = cx
                 .background_executor()
-                .spawn(async move { session::write_recovery(&id, &recovery).is_ok() })
+                .spawn(async move {
+                    session::write_recovery_text(&id, path.as_deref(), &text, crlf).is_ok()
+                })
                 .await;
             _ = this.update(cx, |this, _| {
                 this.recovery_written |= written;
@@ -638,8 +641,8 @@ impl DocumentView {
     /// Check spelling in the background, after a pause when `debounce`.
     fn schedule_spell_check(&mut self, debounce: bool, cx: &mut Context<Self>) {
         let Some(language) = Self::spell_language(cx) else {
+            self.spell_task = None;
             if self.spell_checked.take().is_some() || !self.misspellings.is_empty() {
-                self.spell_task = None;
                 self.misspellings = Arc::default();
                 self.show_misspellings(cx);
             }
@@ -664,7 +667,9 @@ impl DocumentView {
                 })
                 .await;
             _ = this.update(cx, |this, cx| {
-                if this.revision != revision {
+                if this.revision != revision
+                    || Self::spell_language(cx).as_deref() != Some(checked_language.as_str())
+                {
                     return;
                 }
                 this.spell_task = None;
@@ -966,26 +971,26 @@ impl DocumentView {
 
     /// Edit the part of the document holding `offset` (a caret position).
     fn live_open_at(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let source = self.editor.read(cx).value().to_string();
+        let source = self.editor.read(cx).value();
         let editable = live::editable_at(&source, offset);
-        self.live_open(editable, offset..offset, window, cx);
+        self.live_open(&source, editable, offset..offset, window, cx);
     }
 
     /// Edit `editable` in place, with `selection` (in the source) selected.
     fn live_open(
         &mut self,
+        source: &str,
         editable: live::Editable,
         selection: Range<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let source = self.editor.read(cx).value().to_string();
         let range = editable.range.start.min(source.len())..editable.range.end.min(source.len());
         let local = |offset: usize| offset.clamp(range.start, range.end) - range.start;
         let local_selection = local(selection.start)..local(selection.end);
         let text = source[range.clone()].to_string();
         let mode = editable.mode();
-        let frame = live::frame_for(&source, &editable);
+        let frame = live::frame_for(source, &editable);
         let prefix = editable.line_prefix.clone();
         self.live_typing = None;
         self.live_filling = true;
@@ -1007,7 +1012,7 @@ impl DocumentView {
             live::Target::Blank { block, .. } | live::Target::Empty { block } => {
                 Some(block.clone())
             }
-            _ => live::blocks(&source).into_iter().find(|block| {
+            _ => live::blocks(source).into_iter().find(|block| {
                 block.start <= editable.range.start && editable.range.start <= block.end
             }),
         };
@@ -1060,6 +1065,8 @@ impl DocumentView {
     }
 
     fn live_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.live_editor
+            .update(cx, |editor, cx| editor.stop_blink(cx));
         if let Some(editable) = self.live_editable.take() {
             let caret = editable.range.start + self.live_editor.read(cx).cursor();
             self.editor.update(cx, |editor, cx| {
@@ -1086,7 +1093,7 @@ impl DocumentView {
     }
 
     /// Keep the document as it is, to undo what comes next.
-    fn live_push_undo(&mut self, text: String, caret: usize) {
+    fn live_push_undo(&mut self, text: SharedString, caret: usize) {
         self.live_undo.push((text, caret));
         if self.live_undo.len() > LIVE_UNDO_LIMIT {
             self.live_undo.remove(0);
@@ -1103,19 +1110,29 @@ impl DocumentView {
             return;
         };
         let region = editable.range.clone();
-        let source = self.editor.read(cx).value().to_string();
+        let source = self.editor.read(cx).value();
         let Some(old) = source.get(region.clone()) else {
             return;
         };
-        let new = self.live_editor.read(cx).value().to_string();
-        let (range, inserted) = live::diff(old, &new);
-        if range.is_empty() && inserted.is_empty() {
-            return;
-        }
+        let (range, inserted, new_len, typing, cursor) = {
+            let live = self.live_editor.read(cx);
+            let new = live.value();
+            let (range, inserted) = live::diff(old, new);
+            if range.is_empty() && inserted.is_empty() {
+                return;
+            }
+            let typing = inserted.chars().count() <= 1 && old[range.clone()].chars().count() <= 1;
+            (
+                range,
+                inserted.to_string(),
+                new.len(),
+                typing,
+                live.cursor(),
+            )
+        };
         let changed = region.start + range.start..region.start + range.end;
         // Typing a character at a time is one step to undo, until a pause
         // or a move elsewhere.
-        let typing = inserted.chars().count() <= 1 && old[range.clone()].chars().count() <= 1;
         let continues = typing
             && self.live_typing.is_some_and(|(at, place)| {
                 at.elapsed() < LIVE_TYPING_PAUSE && place == region.start
@@ -1126,8 +1143,7 @@ impl DocumentView {
         self.live_typing = typing.then(|| (Instant::now(), region.start));
 
         let utf16 = live::utf16_range(&source, &changed);
-        let inserted = inserted.to_string();
-        let caret = region.start + self.live_editor.read(cx).cursor();
+        let caret = region.start + cursor;
         self.live_filling = true;
         self.editor.update(cx, |editor, cx| {
             // As typed, so the editor's undo groups it as typing.
@@ -1139,9 +1155,9 @@ impl DocumentView {
         // What's edited now: the same part, grown or shrunk, or something
         // the edit made of it (a blank line splits a paragraph, `- ` starts
         // a list item), which is then edited instead.
-        let source = self.editor.read(cx).value().to_string();
+        let source = self.editor.read(cx).value();
         let grown = live::Editable {
-            range: region.start..region.start + new.len(),
+            range: region.start..region.start + new_len,
             ..editable
         };
         let now = live::editable_at(&source, caret);
@@ -1151,7 +1167,7 @@ impl DocumentView {
         } else {
             let selection = self.live_editor.read(cx).selected_range();
             let selection = region.start + selection.start..region.start + selection.end;
-            self.live_open(now, selection, window, cx);
+            self.live_open(&source, now, selection, window, cx);
         }
         self.live_reveal(window, cx);
     }
@@ -1184,7 +1200,7 @@ impl DocumentView {
             return false;
         }
         let x = editor.caret_x();
-        let source = self.editor.read(cx).value().to_string();
+        let source = self.editor.read(cx).value();
         let Some(target) = live::neighbor(&source, &editable, direction) else {
             return false;
         };
@@ -1194,7 +1210,7 @@ impl DocumentView {
         } else {
             target.range.start
         };
-        self.live_open(target, caret..caret, window, cx);
+        self.live_open(&source, target, caret..caret, window, cx);
         if let (live::Direction::Up | live::Direction::Down, Some(x)) = (direction, x) {
             self.live_editor.update(cx, |editor, cx| {
                 editor.place(Placement { x, last_row: up }, cx)
@@ -1215,7 +1231,7 @@ impl DocumentView {
             return false;
         }
         let at = if end {
-            self.editor.read(cx).value().len()
+            self.editor.read(cx).text().len()
         } else {
             0
         };
@@ -1250,7 +1266,7 @@ impl DocumentView {
             // editor clears.
             return !self.live_editor.read(cx).has_cell_selection();
         }
-        let source = self.editor.read(cx).value().to_string();
+        let source = self.editor.read(cx).value();
         let line_start = source[..editable.range.start]
             .rfind('\n')
             .map_or(0, |ix| ix + 1);
@@ -1300,7 +1316,7 @@ impl DocumentView {
             } else {
                 other.range.start
             };
-            self.live_open(other, caret..caret, window, cx);
+            self.live_open(&source, other, caret..caret, window, cx);
             return true;
         }
         let (range, caret) = if backward {
@@ -1397,10 +1413,7 @@ impl DocumentView {
                 true
             }
             live::Target::Paragraph => {
-                let Some(marker) = self
-                    .live_item_line(cx)
-                    .and_then(|_| smart_edit::next_list_marker(&prefix[lead_len..]))
-                else {
+                let Some(marker) = smart_edit::next_list_marker(&prefix[lead_len..]) else {
                     // A paragraph (in a quote too): the editor starts the
                     // next one.
                     return false;
@@ -1435,7 +1448,7 @@ impl DocumentView {
         let Some(editable) = self.live_editable.clone() else {
             return;
         };
-        let text = self.editor.read(cx).value().to_string();
+        let text = self.editor.read(cx).value();
         if let Some(edit) = smart_edit::change_table(&text, editable.range.start, change, focus) {
             self.apply(edit, window, cx);
         }
@@ -1454,8 +1467,8 @@ impl DocumentView {
         let Some((text, at)) = step else {
             return true;
         };
-        let current = self.editor.read(cx).value().to_string();
-        let caret = self.editing(cx).1.end;
+        let current = self.editor.read(cx).value();
+        let caret = self.editing_selection(current.len(), cx).end;
         if redo {
             self.live_undo.push((current, caret));
         } else {
@@ -1570,7 +1583,7 @@ impl DocumentView {
                 .update(cx, |preview, cx| preview.clear_selection(cx));
         }
         // The block under the click, which the preview lists one to a row.
-        let source = self.editor.read(cx).value().to_string();
+        let source = self.editor.read(cx).value();
         let blocks = live::blocks(&source);
         let list = self.preview.read(cx).list_state().clone();
         if list.item_count() != blocks.len() {
@@ -1620,7 +1633,7 @@ impl DocumentView {
         ));
         let expected_origin = first.range.start;
         let caret = first.range.end;
-        self.live_open(first, caret..caret, window, cx);
+        self.live_open(&source, first, caret..caret, window, cx);
         let expected_generation = self.live_editor.read(cx).generation();
         self.live_editor.update(cx, |editor, cx| editor.conceal(cx));
         self.live_place(press, expected_origin, expected_generation, 20, window, cx);
@@ -1639,7 +1652,7 @@ impl DocumentView {
         let editable = live::editable_at(source, start);
         let expected_origin = editable.range.start;
         let caret = editable.range.end;
-        self.live_open(editable, caret..caret, window, cx);
+        self.live_open(source, editable, caret..caret, window, cx);
         let expected_generation = self.live_editor.read(cx).generation();
         self.live_editor.update(cx, |editor, cx| editor.conceal(cx));
         self.live_place_in(press, expected_origin, expected_generation, 20, window, cx);
@@ -1668,7 +1681,7 @@ impl DocumentView {
                 match hit {
                     Some(Hit::Offset(offset)) => this.live_open_at(offset, window, cx),
                     Some(Hit::Object { start, .. }) => {
-                        let source = this.editor.read(cx).value().to_string();
+                        let source = this.editor.read(cx).value();
                         this.live_open_object(&source, start, press, window, cx);
                     }
                     None if frames > 0 => this.live_place(
@@ -1751,7 +1764,7 @@ impl DocumentView {
     fn apply(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
         let selection = edit.selection.clone();
         if self.live_editable.is_some() {
-            let text = self.editor.read(cx).value().to_string();
+            let text = self.editor.read(cx).value();
             self.live_push_undo(text, edit.range.start);
             self.live_typing = None;
         }
@@ -1761,25 +1774,29 @@ impl DocumentView {
             editor.set_selected_range(edit.selection, cx);
         });
         if self.live_editable.is_some() {
-            let source = self.editor.read(cx).value().to_string();
+            let source = self.editor.read(cx).value();
             let editable = live::editable_at(&source, selection.end);
-            self.live_open(editable, selection, window, cx);
+            self.live_open(&source, editable, selection, window, cx);
             self.live_reveal(window, cx);
+        }
+    }
+
+    fn editing_selection(&self, text_len: usize, cx: &App) -> Range<usize> {
+        match &self.live_editable {
+            Some(editable) => {
+                let selection = self.live_editor.read(cx).selected_range();
+                let at = |offset: usize| (editable.range.start + offset).min(text_len);
+                at(selection.start)..at(selection.end)
+            }
+            None => self.editor.read(cx).selected_range(),
         }
     }
 
     /// The document's text and the selection editing applies to: in Live
     /// Preview, the block editor's, placed in the document.
-    fn editing(&self, cx: &App) -> (String, Range<usize>) {
-        let text = self.editor.read(cx).value().to_string();
-        let selection = match &self.live_editable {
-            Some(editable) => {
-                let selection = self.live_editor.read(cx).selected_range();
-                let at = |offset: usize| (editable.range.start + offset).min(text.len());
-                at(selection.start)..at(selection.end)
-            }
-            None => self.editor.read(cx).selected_range(),
-        };
+    fn editing(&self, cx: &App) -> (SharedString, Range<usize>) {
+        let text = self.editor.read(cx).value();
+        let selection = self.editing_selection(text.len(), cx);
         (text, selection)
     }
 
@@ -1925,7 +1942,7 @@ impl DocumentView {
         if links.is_empty() {
             return;
         }
-        let text = self.editor.read(cx).value().to_string();
+        let text = self.editor.read(cx).value();
         let caret = self.editor.read(cx).selected_range();
         let mut markdown = String::new();
         for (ix, (relative, alt)) in links.iter().enumerate() {

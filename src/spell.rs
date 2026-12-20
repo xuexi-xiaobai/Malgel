@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, RwLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock, RwLock},
 };
 
 use markdown::mdast::Node;
@@ -102,21 +102,23 @@ pub fn default_language() -> String {
         .unwrap_or_else(|| BUNDLED_LANGUAGE.to_string())
 }
 
-static DICTIONARIES: LazyLock<Mutex<HashMap<String, Option<Arc<Dictionary>>>>> =
+static DICTIONARIES: LazyLock<Mutex<HashMap<String, Arc<OnceLock<Option<Arc<Dictionary>>>>>>> =
     LazyLock::new(Default::default);
 
 /// The dictionary for `language`, loading it on first use. Loading takes a
 /// moment, so call this off the UI thread.
 pub fn dictionary(language: &str) -> Option<Arc<Dictionary>> {
-    if let Some(loaded) = DICTIONARIES.lock().ok()?.get(language) {
-        return loaded.clone();
-    }
-    let loaded = load(language).map(Arc::new);
-    DICTIONARIES
-        .lock()
-        .ok()?
-        .insert(language.to_string(), loaded.clone());
-    loaded
+    let cell = {
+        let mut map = DICTIONARIES.lock().ok()?;
+        if let Some(cell) = map.get(language) {
+            Arc::clone(cell)
+        } else {
+            let cell = Arc::new(OnceLock::new());
+            map.insert(language.to_string(), Arc::clone(&cell));
+            cell
+        }
+    };
+    cell.get_or_init(|| load(language).map(Arc::new)).clone()
 }
 
 fn load(language: &str) -> Option<Dictionary> {

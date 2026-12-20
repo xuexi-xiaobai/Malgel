@@ -219,13 +219,19 @@ pub fn enter(text: &str, selection: Range<usize>) -> Option<Edit> {
     }
     let caret = selection.start;
     let line = line_at(text, caret);
+    let line_text = &text[line.clone()];
+    let maybe_table = line_text.contains('|');
+    let prefix = parse_prefix(line_text);
+    // Plain lines never continue a list, quote, or table; skip full-document scans.
+    if !maybe_table && (prefix.len == 0 || caret < line.start + prefix.len) {
+        return None;
+    }
     if in_code_fence(text, line.start) {
         return None;
     }
-    if let Some(edit) = table_enter(text, caret) {
+    if maybe_table && let Some(edit) = table_enter(text, caret) {
         return Some(edit);
     }
-    let prefix = parse_prefix(&text[line.clone()]);
     if prefix.len == 0 || caret < line.start + prefix.len {
         return None;
     }

@@ -103,13 +103,31 @@ pub fn new_recovery_id() -> String {
     )
 }
 
-pub fn write_recovery(id: &str, recovery: &Recovery) -> std::io::Result<()> {
-    let path = recovery_path(id).ok_or_else(|| std::io::Error::other("no config folder"))?;
-    if let Some(dir) = path.parent() {
+#[derive(Serialize)]
+struct RecoveryRef<'a> {
+    path: Option<&'a Path>,
+    text: &'a str,
+    crlf: bool,
+}
+
+pub fn write_recovery_text(
+    id: &str,
+    path: Option<&Path>,
+    text: &str,
+    crlf: bool,
+) -> std::io::Result<()> {
+    let target = recovery_path(id).ok_or_else(|| std::io::Error::other("no config folder"))?;
+    if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let json = serde_json::to_string(recovery).map_err(std::io::Error::other)?;
-    document::save(&path, &json, LineEnding::Lf)
+    let recovery = RecoveryRef { path, text, crlf };
+    document::save_with(&target, |writer| {
+        serde_json::to_writer(writer, &recovery).map_err(std::io::Error::other)
+    })
+}
+
+pub fn write_recovery(id: &str, recovery: &Recovery) -> std::io::Result<()> {
+    write_recovery_text(id, recovery.path.as_deref(), &recovery.text, recovery.crlf)
 }
 
 pub fn read_recovery(id: &str) -> Option<Recovery> {

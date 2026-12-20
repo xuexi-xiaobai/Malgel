@@ -95,6 +95,12 @@ impl Global for ViewerWindows {}
 /// Show the diagram drawn from `source` in a window of its own.
 pub fn open(source: &str, title: String, cx: &mut App) {
     let key = content_hash(source);
+    if cx.has_global::<ViewerWindows>() {
+        let live = cx.windows();
+        cx.global_mut::<ViewerWindows>()
+            .0
+            .retain(|_, handle| live.contains(handle));
+    }
     if let Some(handle) = cx
         .try_global::<ViewerWindows>()
         .and_then(|windows| windows.0.get(&key).copied())
@@ -129,7 +135,7 @@ pub fn open(source: &str, title: String, cx: &mut App) {
     let source = source.to_string();
     match gpui_kit::open_window(options, cx, move |window, cx| {
         window.set_window_title(&title);
-        cx.new(|cx| DiagramViewer::new(source, title, window, cx))
+        cx.new(|cx| DiagramViewer::new(key, source, title, window, cx))
     }) {
         Ok((handle, _)) => {
             cx.default_global::<ViewerWindows>().0.insert(key, handle);
@@ -140,10 +146,15 @@ pub fn open(source: &str, title: String, cx: &mut App) {
 
 /// Close every viewer window, as they belong to the main window.
 pub fn close_all(cx: &mut App) {
-    let handles: Vec<AnyWindowHandle> = cx
-        .try_global::<ViewerWindows>()
-        .map(|windows| windows.0.values().copied().collect())
-        .unwrap_or_default();
+    let handles: Vec<AnyWindowHandle> = if cx.has_global::<ViewerWindows>() {
+        cx.global_mut::<ViewerWindows>()
+            .0
+            .drain()
+            .map(|(_, handle)| handle)
+            .collect()
+    } else {
+        Vec::new()
+    };
     for handle in handles {
         _ = handle.update(cx, |_, window, _| window.remove_window());
     }
@@ -151,7 +162,6 @@ pub fn close_all(cx: &mut App) {
 
 /// A diagram drawn for the viewer.
 struct Drawn {
-    svg: Arc<str>,
     image: Arc<Image>,
     /// The SVG's viewBox: where the diagram's coordinates start, and its
     /// natural size in pixels.
@@ -200,13 +210,29 @@ pub struct DiagramViewer {
 }
 
 impl DiagramViewer {
-    fn new(source: String, title: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        key: u64,
+        source: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         // Redraw in the new colors when the theme changes.
         let theme_subscription = cx.observe_global_in::<Theme>(window, |this, _, cx| {
             this.draw(cx);
         });
+        let handle = window.window_handle();
+        cx.on_release(move |_, cx| {
+            if cx.has_global::<ViewerWindows>() {
+                let windows = cx.global_mut::<ViewerWindows>();
+                if windows.0.get(&key) == Some(&handle) {
+                    windows.0.remove(&key);
+                }
+            }
+        })
+        .detach();
         let mut this = Self {
             focus_handle,
             source,
@@ -241,10 +267,11 @@ impl DiagramViewer {
             let diagram = diagram::render(&source, &theme, &id)?;
             let view_box = view_box(&diagram.svg)
                 .unwrap_or_else(|| Bounds::new(point(0., 0.), size(diagram.width, diagram.height)));
-            let svg: Arc<str> = diagram.svg.into();
             Ok(Arc::new(Drawn {
-                image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg.as_bytes().to_vec())),
-                svg,
+                image: Arc::new(Image::from_bytes(
+                    ImageFormat::Svg,
+                    diagram.svg.into_bytes(),
+                )),
                 view_box,
             }))
         });
@@ -678,7 +705,7 @@ fn view_box(svg: &str) -> Option<Bounds<f32>> {
 /// The SVG of just the part of the diagram `view` shows, sized in device
 /// pixels.
 fn cropped_svg(drawn: &Drawn, view: View) -> Option<String> {
-    let svg = &drawn.svg;
+    let svg = std::str::from_utf8(drawn.image.bytes()).ok()?;
     let root_end = svg.find('>')?;
     let mut root = svg[..root_end].to_string();
     for name in ["width", "height", "viewBox", "preserveAspectRatio"] {
@@ -733,8 +760,7 @@ mod tests {
 
     fn drawn(svg: &str) -> Drawn {
         Drawn {
-            svg: svg.into(),
-            image: Arc::new(Image::from_bytes(ImageFormat::Svg, Vec::new())),
+            image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg.as_bytes().to_vec())),
             view_box: view_box(svg).unwrap(),
         }
     }

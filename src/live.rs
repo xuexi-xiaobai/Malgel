@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     ops::Range,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -663,7 +663,7 @@ pub struct LiveBlockPlugin {
     state: Arc<LiveState>,
     preview: WeakEntity<TextViewState>,
     /// The extensions a nested view renders with.
-    nested: Arc<OnceLock<MarkdownExtensions>>,
+    nested: Weak<OnceLock<MarkdownExtensions>>,
     env: Arc<PreviewEnv>,
 }
 
@@ -671,7 +671,7 @@ impl LiveBlockPlugin {
     pub fn new(
         state: Arc<LiveState>,
         preview: WeakEntity<TextViewState>,
-        nested: Arc<OnceLock<MarkdownExtensions>>,
+        nested: Weak<OnceLock<MarkdownExtensions>>,
         env: Arc<PreviewEnv>,
     ) -> Self {
         Self {
@@ -883,7 +883,8 @@ impl MarkdownPlugin for LiveBlockPlugin {
                     .opacity(0.3);
                 let colors = crate::live_editor::math_colors(cx);
                 let paragraph = crate::live_editor::paragraph(&display, key, highlight, colors);
-                let render = crate::live_editor::render_context_with(window, cx, self.nested.get());
+                let nested = self.nested.upgrade().and_then(|lock| lock.get().cloned());
+                let render = crate::live_editor::render_context_with(window, cx, nested.as_ref());
                 let block = gpui_kit::base::text::editor_host::BlockNode::Paragraph(paragraph);
                 let element =
                     crate::live_editor::render_after(&block, Neighbor::None, &render, window, cx);
@@ -909,7 +910,8 @@ impl MarkdownPlugin for LiveBlockPlugin {
                 markdown,
                 generation,
             } => {
-                let Some(extensions) = self.nested.get() else {
+                let Some(extensions) = self.nested.upgrade().and_then(|lock| lock.get().cloned())
+                else {
                     return div().into_any_element();
                 };
                 let content = div()
@@ -917,7 +919,7 @@ impl MarkdownPlugin for LiveBlockPlugin {
                     .child(nested_view(
                         ("live-object", *start),
                         markdown.clone(),
-                        extensions.clone(),
+                        extensions,
                         &self.env,
                     ))
                     .into_any_element();
@@ -931,13 +933,14 @@ impl MarkdownPlugin for LiveBlockPlugin {
                 .into_any_element()
             }
             Part::Nested { markdown, key } => {
-                let Some(extensions) = self.nested.get() else {
+                let Some(extensions) = self.nested.upgrade().and_then(|lock| lock.get().cloned())
+                else {
                     return div().into_any_element();
                 };
                 nested_view(
                     ("live-nested", *key),
                     markdown.clone(),
-                    extensions.clone(),
+                    extensions,
                     &self.env,
                 )
                 .into_any_element()
@@ -1036,7 +1039,8 @@ impl LiveBlockPlugin {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let render = crate::live_editor::render_context_with(window, cx, self.nested.get());
+        let nested = self.nested.upgrade().and_then(|lock| lock.get().cloned());
+        let render = crate::live_editor::render_context_with(window, cx, nested.as_ref());
         // Drawn as the editor draws a table: what's rendered here goes
         // without plugins, and a table can be one of theirs.
         if let Some(model) = live_table::shown_in(markdown) {
@@ -1052,7 +1056,7 @@ impl LiveBlockPlugin {
                 ))
                 .into_any_element();
         }
-        let extensions = Arc::new(self.nested.get().cloned().unwrap_or_default());
+        let extensions = Arc::new(nested.unwrap_or_default());
         let Ok(blocks) = parse_markdown(markdown, extensions) else {
             return div().into_any_element();
         };
@@ -1072,11 +1076,11 @@ impl LiveBlockPlugin {
 /// its height whether or not the table is being edited.
 pub struct TablePlugin {
     state: Arc<LiveState>,
-    nested: Arc<OnceLock<MarkdownExtensions>>,
+    nested: Weak<OnceLock<MarkdownExtensions>>,
 }
 
 impl TablePlugin {
-    pub fn new(state: Arc<LiveState>, nested: Arc<OnceLock<MarkdownExtensions>>) -> Self {
+    pub fn new(state: Arc<LiveState>, nested: Weak<OnceLock<MarkdownExtensions>>) -> Self {
         Self { state, nested }
     }
 }
@@ -1109,7 +1113,8 @@ impl MarkdownPlugin for TablePlugin {
             .opacity(0.3);
         let colors = crate::live_editor::math_colors(cx);
         let block = crate::live_editor::table(model, highlight, colors);
-        let render = crate::live_editor::render_context_with(window, cx, self.nested.get());
+        let nested = self.nested.upgrade().and_then(|lock| lock.get().cloned());
+        let render = crate::live_editor::render_context_with(window, cx, nested.as_ref());
         div()
             .w_full()
             .child(crate::live_editor::render_after(
