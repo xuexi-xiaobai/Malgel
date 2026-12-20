@@ -2405,7 +2405,7 @@ impl DocumentView {
                 this.child(
                     gpui_kit::canvas(
                         |_, _, _| {},
-                        move |_, _, window, _| {
+                        move |canvas_bounds, _, window, _| {
                             let Some(row) = list.bounds_for_item(block) else {
                                 return;
                             };
@@ -2415,19 +2415,24 @@ impl DocumentView {
                             if bottom <= top {
                                 return;
                             }
-                            let left = (viewport.left() + inset - px(10.)).max(viewport.left());
-                            let right = (viewport.right() - inset + px(10.)).min(viewport.right());
+                            // `row` and `viewport` already include `TextView`'s
+                            // horizontal `inset` padding, so expand slightly
+                            // around `row` and clamp to the outer pane bounds.
+                            let left = (row.left() - px(10.)).max(canvas_bounds.left());
+                            let right = (row.right() + px(10.)).min(canvas_bounds.right());
+                            let bar_top = (top - px(2.)).max(viewport.top());
+                            let bar_bottom = (bottom + px(2.)).min(viewport.bottom());
                             let highlight = gpui_kit::Bounds::from_corners(
-                                point(left, top - px(2.)),
-                                point(right, bottom + px(2.)),
+                                point(left, bar_top),
+                                point(right, bar_bottom),
                             );
                             window.paint_quad(gpui_kit::fill(
                                 highlight,
                                 accent.opacity(0.16 * alpha),
                             ));
                             let bar = gpui_kit::Bounds::new(
-                                point(left, top - px(2.)),
-                                gpui_kit::size(px(3.), (bottom - top) + px(4.)),
+                                point(left, bar_top),
+                                gpui_kit::size(px(3.), (bar_bottom - bar_top).max(px(0.))),
                             );
                             window.paint_quad(gpui_kit::fill(bar, accent.opacity(0.85 * alpha)));
                         },
