@@ -98,6 +98,114 @@ const LIVE_UNDO_LIMIT: usize = 200;
 /// A pause in typing longer than this starts a new undo step.
 const LIVE_TYPING_PAUSE: Duration = Duration::from_secs(1);
 
+/// One reversible edit in Live Preview, storing only the changed span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveUndoStep {
+    /// Byte range in the document BEFORE the edit (where `removed` lived).
+    range: Range<usize>,
+    /// Text deleted from `range`.
+    removed: String,
+    /// Text inserted at `range.start`.
+    inserted: String,
+    /// Caret byte offset before / after the edit.
+    caret_before: usize,
+    caret_after: usize,
+}
+
+impl LiveUndoStep {
+    fn is_noop(&self) -> bool {
+        self.removed == self.inserted
+    }
+
+    /// `(range_in_current_doc, expected_slice, replacement, target_caret)`.
+    fn replay(&self, redo: bool) -> (Range<usize>, &str, &str, usize) {
+        if redo {
+            (
+                self.range.clone(),
+                &self.removed,
+                &self.inserted,
+                self.caret_after,
+            )
+        } else {
+            (
+                self.range.start..self.range.start + self.inserted.len(),
+                &self.inserted,
+                &self.removed,
+                self.caret_before,
+            )
+        }
+    }
+
+    /// Merge a consecutive single-character typing, backspace, or delete edit
+    /// into `self` when the two edits cleanly adjoin. Returns `false` if
+    /// `next` must be pushed as its own step.
+    fn try_coalesce(&mut self, next: &LiveUndoStep) -> bool {
+        let prev_end = self.range.start + self.inserted.len();
+        // Forward typing right after the previous insertion.
+        if next.removed.is_empty() && !next.inserted.is_empty() && next.range.start == prev_end {
+            self.inserted.push_str(&next.inserted);
+            self.caret_after = next.caret_after;
+            return true;
+        }
+        // Backspace erasing the tail of what this burst inserted.
+        if next.inserted.is_empty()
+            && !next.removed.is_empty()
+            && next.range.end == prev_end
+            && next.range.start >= self.range.start
+            && self.inserted.ends_with(&next.removed)
+        {
+            let new_len = self.inserted.len() - next.removed.len();
+            self.inserted.truncate(new_len);
+            self.caret_after = next.caret_after;
+            return true;
+        }
+        // Consecutive backspaces deleting original text backwards.
+        if self.inserted.is_empty()
+            && next.inserted.is_empty()
+            && !next.removed.is_empty()
+            && next.range.end == self.range.start
+        {
+            self.range.start = next.range.start;
+            self.removed.insert_str(0, &next.removed);
+            self.caret_before = next.caret_before;
+            self.caret_after = next.caret_after;
+            return true;
+        }
+        // Consecutive forward deletes removing original text forwards.
+        if self.inserted.is_empty()
+            && next.inserted.is_empty()
+            && !next.removed.is_empty()
+            && next.range.start == self.range.start
+        {
+            self.range.end += next.removed.len();
+            self.removed.push_str(&next.removed);
+            self.caret_after = next.caret_after;
+            return true;
+        }
+        false
+    }
+}
+
+/// Cached Live Preview block and editable index for a document snapshot.
+struct LiveIndex {
+    source: SharedString,
+    blocks: Arc<[Range<usize>]>,
+    editables: Arc<[live::Editable]>,
+}
+
+impl LiveIndex {
+    fn matches(&self, source: &SharedString) -> bool {
+        self.matches_str(source.as_ref())
+    }
+
+    fn matches_str(&self, source: &str) -> bool {
+        if self.source.len() != source.len() {
+            return false;
+        }
+        self.source.as_ptr() == source.as_ptr() || self.source.as_ref() == source
+    }
+}
+
 pub struct DocumentView {
     editor: Entity<EditorState>,
     preview: Entity<TextViewState>,
@@ -120,10 +228,12 @@ pub struct DocumentView {
     live_filling: bool,
     /// Changed to have the preview parse again when what's edited moves.
     parser_revision: u64,
-    /// The document before each step of editing, to undo it, and what
-    /// undoing took away, to redo.
-    live_undo: Vec<(SharedString, usize)>,
-    live_redo: Vec<(SharedString, usize)>,
+    /// Incremental edits in Live Preview, to undo and redo without storing
+    /// full document snapshots.
+    live_undo: Vec<LiveUndoStep>,
+    live_redo: Vec<LiveUndoStep>,
+    /// Cached block/editable parse for the latest Live Preview source.
+    live_index: Option<LiveIndex>,
     /// When typing last happened, and where, to make one undo step of it.
     live_typing: Option<(Instant, usize)>,
     /// Where the last left button press in Live Preview landed.
@@ -181,7 +291,7 @@ pub struct DocumentView {
     synced_preview_rows: usize,
     /// In Live Preview, the text the preview last rendered and its
     /// top-level blocks.
-    live_rows: Option<(String, Vec<Range<usize>>)>,
+    live_rows: Option<(SharedString, Arc<[Range<usize>]>)>,
     /// Measured widths used to center the text column.
     editor_width: Pixels,
     preview_width: Pixels,
@@ -282,6 +392,7 @@ impl DocumentView {
             parser_revision: 0,
             live_undo: Vec::new(),
             live_redo: Vec::new(),
+            live_index: None,
             live_typing: None,
             live_press: None,
             preview,
@@ -969,17 +1080,57 @@ impl DocumentView {
         }
     }
 
+    /// Return cached `(blocks, editables)` for `source`, reparsing at most
+    /// once per distinct document snapshot.
+    fn live_index_for(
+        &mut self,
+        source: &SharedString,
+    ) -> (Arc<[Range<usize>]>, Arc<[live::Editable]>) {
+        if let Some(cached) = &self.live_index
+            && cached.matches(source)
+        {
+            return (cached.blocks.clone(), cached.editables.clone());
+        }
+        let (blocks, editables) = live::blocks_and_editables(source);
+        let blocks: Arc<[Range<usize>]> = Arc::from(blocks);
+        let editables: Arc<[live::Editable]> = Arc::from(editables);
+        self.live_index = Some(LiveIndex {
+            source: source.clone(),
+            blocks: blocks.clone(),
+            editables: editables.clone(),
+        });
+        (blocks, editables)
+    }
+
+    /// Return top-level block ranges for `source`, reusing `live_index` when
+    /// it matches (and populating it if `source` matches `self.source`).
+    fn live_blocks_for_str(&mut self, source: &str) -> Arc<[Range<usize>]> {
+        if let Some(cached) = &self.live_index
+            && cached.matches_str(source)
+        {
+            return cached.blocks.clone();
+        }
+        if self.source.len() == source.len()
+            && (self.source.as_ptr() == source.as_ptr() || self.source.as_ref() == source)
+        {
+            let source = self.source.clone();
+            return self.live_index_for(&source).0;
+        }
+        Arc::from(live::blocks(source))
+    }
+
     /// Edit the part of the document holding `offset` (a caret position).
     fn live_open_at(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.editor.read(cx).value();
-        let editable = live::editable_at(&source, offset);
+        let (blocks, editables) = self.live_index_for(&source);
+        let editable = live::editable_at_in(&source, &blocks, &editables, offset);
         self.live_open(&source, editable, offset..offset, window, cx);
     }
 
     /// Edit `editable` in place, with `selection` (in the source) selected.
     fn live_open(
         &mut self,
-        source: &str,
+        source: &SharedString,
         editable: live::Editable,
         selection: Range<usize>,
         window: &mut Window,
@@ -1012,9 +1163,14 @@ impl DocumentView {
             live::Target::Blank { block, .. } | live::Target::Empty { block } => {
                 Some(block.clone())
             }
-            _ => live::blocks(source).into_iter().find(|block| {
-                block.start <= editable.range.start && editable.range.start <= block.end
-            }),
+            _ => self
+                .live_index_for(source)
+                .0
+                .iter()
+                .find(|block| {
+                    block.start <= editable.range.start && editable.range.start <= block.end
+                })
+                .cloned(),
         };
         self.live_state.set_focus(focus);
         self.live_state.set(Some(editable.clone()));
@@ -1038,13 +1194,19 @@ impl DocumentView {
         if self
             .live_rows
             .as_ref()
-            .is_some_and(|(text, _)| text == source)
+            .is_some_and(|(text, _)| text.as_ref() == source)
         {
             return;
         }
-        let blocks = live::blocks(source);
-        let Some((old_source, old)) = self.live_rows.replace((source.to_string(), blocks.clone()))
-        else {
+        let blocks = self.live_blocks_for_str(source);
+        let saved_source = if self.source.len() == source.len()
+            && (self.source.as_ptr() == source.as_ptr() || self.source.as_ref() == source)
+        {
+            self.source.clone()
+        } else {
+            SharedString::from(source.to_string())
+        };
+        let Some((old_source, old)) = self.live_rows.replace((saved_source, blocks.clone())) else {
             return;
         };
         let new = &blocks;
@@ -1076,6 +1238,7 @@ impl DocumentView {
         }
         self.live_undo.clear();
         self.live_redo.clear();
+        self.live_index = None;
         self.live_typing = None;
         self.live_state.set(None);
         self.live_state.set_focus(None);
@@ -1092,13 +1255,40 @@ impl DocumentView {
             .parser_revision(self.parser_revision);
     }
 
-    /// Keep the document as it is, to undo what comes next.
-    fn live_push_undo(&mut self, text: SharedString, caret: usize) {
-        self.live_undo.push((text, caret));
+    /// Keep a reversible delta step to undo what just happened.
+    fn live_push_undo(&mut self, step: LiveUndoStep) {
+        self.live_redo.clear();
+        if step.is_noop() {
+            return;
+        }
+        self.live_undo.push(step);
         if self.live_undo.len() > LIVE_UNDO_LIMIT {
             self.live_undo.remove(0);
         }
+    }
+
+    /// Record a single-character edit, coalescing it into the previous step
+    /// when it cleanly adjoins. Returns whether the typing burst remains open.
+    fn live_record_typing(&mut self, step: LiveUndoStep, continues: bool) -> bool {
         self.live_redo.clear();
+        if step.is_noop() {
+            return true;
+        }
+        if continues
+            && let Some(prev) = self.live_undo.last_mut()
+            && prev.try_coalesce(&step)
+        {
+            if prev.is_noop() {
+                self.live_undo.pop();
+                return false;
+            }
+            return true;
+        }
+        self.live_undo.push(step);
+        if self.live_undo.len() > LIVE_UNDO_LIMIT {
+            self.live_undo.remove(0);
+        }
+        true
     }
 
     /// The editor in place changed: make the same change to the document.
@@ -1114,36 +1304,48 @@ impl DocumentView {
         let Some(old) = source.get(region.clone()) else {
             return;
         };
-        let (range, inserted, new_len, typing, cursor) = {
+        let (range, inserted, removed, new_len, typing, cursor) = {
             let live = self.live_editor.read(cx);
             let new = live.value();
             let (range, inserted) = live::diff(old, new);
             if range.is_empty() && inserted.is_empty() {
                 return;
             }
-            let typing = inserted.chars().count() <= 1 && old[range.clone()].chars().count() <= 1;
+            let removed = &old[range.clone()];
+            let typing = inserted.chars().count() <= 1 && removed.chars().count() <= 1;
             (
                 range,
                 inserted.to_string(),
+                removed.to_string(),
                 new.len(),
                 typing,
                 live.cursor(),
             )
         };
         let changed = region.start + range.start..region.start + range.end;
-        // Typing a character at a time is one step to undo, until a pause
-        // or a move elsewhere.
+        let caret = region.start + cursor;
+        // Typing a character at a time is one step to undo, until a pause,
+        // a move elsewhere, or a non-adjacent edit.
         let continues = typing
             && self.live_typing.is_some_and(|(at, place)| {
                 at.elapsed() < LIVE_TYPING_PAUSE && place == region.start
             });
-        if !continues {
-            self.live_push_undo(source.clone(), changed.start);
-        }
-        self.live_typing = typing.then(|| (Instant::now(), region.start));
+        let step = LiveUndoStep {
+            range: changed.clone(),
+            removed,
+            inserted: inserted.clone(),
+            caret_before: changed.start,
+            caret_after: caret,
+        };
+        let keep_burst = if typing {
+            self.live_record_typing(step, continues)
+        } else {
+            self.live_push_undo(step);
+            false
+        };
+        self.live_typing = keep_burst.then(|| (Instant::now(), region.start));
 
         let utf16 = live::utf16_range(&source, &changed);
-        let caret = region.start + cursor;
         self.live_filling = true;
         self.editor.update(cx, |editor, cx| {
             // As typed, so the editor's undo groups it as typing.
@@ -1160,7 +1362,8 @@ impl DocumentView {
             range: region.start..region.start + new_len,
             ..editable
         };
-        let now = live::editable_at(&source, caret);
+        let (blocks, editables) = self.live_index_for(&source);
+        let now = live::editable_at_in(&source, &blocks, &editables, caret);
         if now.same_place(&grown) && now.range == grown.range {
             self.live_state.set(Some(now.clone()));
             self.live_editable = Some(now);
@@ -1201,7 +1404,8 @@ impl DocumentView {
         }
         let x = editor.caret_x();
         let source = self.editor.read(cx).value();
-        let Some(target) = live::neighbor(&source, &editable, direction) else {
+        let (_, editables) = self.live_index_for(&source);
+        let Some(target) = live::neighbor_in(&editables, &editable, direction) else {
             return false;
         };
         let up = matches!(direction, live::Direction::Up | live::Direction::Left);
@@ -1297,7 +1501,8 @@ impl DocumentView {
         } else {
             live::Direction::Right
         };
-        let Some(other) = live::neighbor(&source, &editable, direction) else {
+        let (_, editables) = self.live_index_for(&source);
+        let Some(other) = live::neighbor_in(&editables, &editable, direction) else {
             return true;
         };
         let joinable = |target: &live::Target| {
@@ -1459,25 +1664,32 @@ impl DocumentView {
         if self.live_editable.is_none() || !self.live_editor.focus_handle(cx).is_focused(window) {
             return false;
         }
-        let step = if redo {
+        let Some(step) = (if redo {
             self.live_redo.pop()
         } else {
             self.live_undo.pop()
-        };
-        let Some((text, at)) = step else {
+        }) else {
             return true;
         };
-        let current = self.editor.read(cx).value();
-        let caret = self.editing_selection(current.len(), cx).end;
-        if redo {
-            self.live_undo.push((current, caret));
-        } else {
-            self.live_redo.push((current, caret));
+        let source = self.editor.read(cx).value();
+        let (range, expected, replacement, at) = step.replay(redo);
+        if source.get(range.clone()) != Some(expected) {
+            self.live_typing = None;
+            return true;
         }
+        let utf16 = live::utf16_range(&source, &range);
         self.live_filling = true;
-        self.editor
-            .update(cx, |editor, cx| editor.replace_all(text, window, cx));
+        self.editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(Some(utf16), replacement, window, cx);
+        });
         self.live_filling = false;
+        if redo {
+            self.live_undo.push(step);
+        } else {
+            self.live_redo.push(step);
+        }
+        let after = self.editor.read(cx).value();
+        let at = floor_char_boundary(&after, at);
         self.live_open_at(at, window, cx);
         self.live_reveal(window, cx);
         true
@@ -1584,7 +1796,7 @@ impl DocumentView {
         }
         // The block under the click, which the preview lists one to a row.
         let source = self.editor.read(cx).value();
-        let blocks = live::blocks(&source);
+        let (blocks, editables) = self.live_index_for(&source);
         let list = self.preview.read(cx).list_state().clone();
         if list.item_count() != blocks.len() {
             live_log(format_args!(
@@ -1619,9 +1831,11 @@ impl DocumentView {
         }
         // Another block: open it drawn as the preview draws it, then put the
         // caret where the click landed once it's laid out.
-        let Some(first) = live::editables(&source).into_iter().find(|editable| {
-            block.start <= editable.range.start && editable.range.end <= block.end
-        }) else {
+        let Some(first) = editables
+            .iter()
+            .find(|editable| block.start <= editable.range.start && editable.range.end <= block.end)
+            .cloned()
+        else {
             live_log(format_args!(
                 "[live_click] bail: no editable in block ix={ix} range={block:?}"
             ));
@@ -1643,13 +1857,14 @@ impl DocumentView {
     /// inline math) and place the caret inside that block at `press`.
     fn live_open_object(
         &mut self,
-        source: &str,
+        source: &SharedString,
         start: usize,
         press: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editable = live::editable_at(source, start);
+        let (blocks, editables) = self.live_index_for(source);
+        let editable = live::editable_at_in(source, &blocks, &editables, start);
         let expected_origin = editable.range.start;
         let caret = editable.range.end;
         self.live_open(source, editable, caret..caret, window, cx);
@@ -1765,7 +1980,15 @@ impl DocumentView {
         let selection = edit.selection.clone();
         if self.live_editable.is_some() {
             let text = self.editor.read(cx).value();
-            self.live_push_undo(text, edit.range.start);
+            if let Some(removed) = text.get(edit.range.clone()) {
+                self.live_push_undo(LiveUndoStep {
+                    range: edit.range.clone(),
+                    removed: removed.to_string(),
+                    inserted: edit.text.clone(),
+                    caret_before: edit.range.start,
+                    caret_after: selection.end,
+                });
+            }
             self.live_typing = None;
         }
         self.editor.update(cx, |editor, cx| {
@@ -1775,7 +1998,8 @@ impl DocumentView {
         });
         if self.live_editable.is_some() {
             let source = self.editor.read(cx).value();
-            let editable = live::editable_at(&source, selection.end);
+            let (blocks, editables) = self.live_index_for(&source);
+            let editable = live::editable_at_in(&source, &blocks, &editables, selection.end);
             self.live_open(&source, editable, selection, window, cx);
             self.live_reveal(window, cx);
         }
@@ -2924,6 +3148,239 @@ mod tests {
         let stamp = chrono_like_timestamp();
         assert_eq!(stamp.len(), 15);
         assert!(stamp.starts_with("20"));
+    }
+
+    #[test]
+    fn live_undo_step_coalescing_and_replay() {
+        let apply_replay = |doc: &mut String, step: &LiveUndoStep, redo: bool| -> usize {
+            let (range, expected, replacement, at) = step.replay(redo);
+            assert_eq!(doc.get(range.clone()), Some(expected));
+            doc.replace_range(range, replacement);
+            at
+        };
+
+        // Forward typing burst coalesces cleanly, then backspaces part of it.
+        let mut step = LiveUndoStep {
+            range: 2..2,
+            removed: String::new(),
+            inserted: "a".to_string(),
+            caret_before: 2,
+            caret_after: 3,
+        };
+        assert!(step.try_coalesce(&LiveUndoStep {
+            range: 3..3,
+            removed: String::new(),
+            inserted: "😀".to_string(),
+            caret_before: 3,
+            caret_after: 7,
+        }));
+        assert!(step.try_coalesce(&LiveUndoStep {
+            range: 3..7,
+            removed: "😀".to_string(),
+            inserted: String::new(),
+            caret_before: 3,
+            caret_after: 3,
+        }));
+        assert!(step.try_coalesce(&LiveUndoStep {
+            range: 3..3,
+            removed: String::new(),
+            inserted: "b".to_string(),
+            caret_before: 3,
+            caret_after: 4,
+        }));
+        assert_eq!(step.inserted, "ab");
+        assert_eq!(step.caret_before, 2);
+        assert_eq!(step.caret_after, 4);
+
+        let mut doc = "hiab!".to_string();
+        assert_eq!(apply_replay(&mut doc, &step, false), 2);
+        assert_eq!(doc, "hi!");
+        assert_eq!(apply_replay(&mut doc, &step, true), 4);
+        assert_eq!(doc, "hiab!");
+
+        // Non-adjacent edit must NOT coalesce.
+        assert!(!step.try_coalesce(&LiveUndoStep {
+            range: 0..0,
+            removed: String::new(),
+            inserted: "x".to_string(),
+            caret_before: 0,
+            caret_after: 1,
+        }));
+
+        // Consecutive backspaces deleting original text backwards coalesce.
+        let mut bs = LiveUndoStep {
+            range: 4..5,
+            removed: "o".to_string(),
+            inserted: String::new(),
+            caret_before: 4,
+            caret_after: 4,
+        };
+        assert!(bs.try_coalesce(&LiveUndoStep {
+            range: 3..4,
+            removed: "l".to_string(),
+            inserted: String::new(),
+            caret_before: 3,
+            caret_after: 3,
+        }));
+        assert_eq!(bs.range, 3..5);
+        assert_eq!(bs.removed, "lo");
+        let mut doc = "hel".to_string();
+        assert_eq!(apply_replay(&mut doc, &bs, false), 3);
+        assert_eq!(doc, "hello");
+        assert_eq!(apply_replay(&mut doc, &bs, true), 3);
+        assert_eq!(doc, "hel");
+
+        // Consecutive forward deletes coalesce.
+        let mut del = LiveUndoStep {
+            range: 1..2,
+            removed: "e".to_string(),
+            inserted: String::new(),
+            caret_before: 1,
+            caret_after: 1,
+        };
+        assert!(del.try_coalesce(&LiveUndoStep {
+            range: 1..2,
+            removed: "l".to_string(),
+            inserted: String::new(),
+            caret_before: 1,
+            caret_after: 1,
+        }));
+        assert_eq!(del.range, 1..3);
+        assert_eq!(del.removed, "el");
+        let mut doc = "hlo".to_string();
+        assert_eq!(apply_replay(&mut doc, &del, false), 1);
+        assert_eq!(doc, "hello");
+        assert_eq!(apply_replay(&mut doc, &del, true), 1);
+        assert_eq!(doc, "hlo");
+    }
+
+    #[gpui_kit::test]
+    fn live_preview_delta_undo_redo_and_coalescing(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::VisualTestContext;
+
+        let initial = "Hello world\n\nSecond paragraph.\n";
+        let (doc, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Live,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                DocumentView::new(initial.to_string(), None, LineEnding::Lf, window, cx)
+            })
+        };
+        let cx: &mut VisualTestContext = cx;
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+            }
+        };
+        settle(cx);
+
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| {
+                d.live_open_at(5, window, cx);
+                // Simulate a coalesced single-char typing burst with emoji.
+                for (offset, ch) in [(5, "!"), (6, "😀"), (10, "?")] {
+                    d.live_editor.update(cx, |ed, cx| {
+                        let local = ed.value().to_string();
+                        let next = format!("{}{}{}", &local[..offset], ch, &local[offset..]);
+                        let generation = ed.generation();
+                        ed.set_value(
+                            next,
+                            0,
+                            crate::live_inline::Mode::Prose,
+                            crate::live_editor::Frame::Text,
+                            String::new(),
+                            generation,
+                            cx,
+                        );
+                        let caret = offset + ch.len();
+                        ed.set_selected_range(caret..caret, cx);
+                    });
+                    d.live_changed(window, cx);
+                }
+                assert_eq!(
+                    d.editor.read(cx).value(),
+                    "Hello!😀? world\n\nSecond paragraph.\n"
+                );
+                assert_eq!(d.live_undo.len(), 1, "burst should coalesce into 1 step");
+                assert!(d.live_redo.is_empty());
+
+                // Non-typing edit via `apply` creates a second step.
+                d.apply(
+                    Edit {
+                        range: 0..5,
+                        text: "Greetings".to_string(),
+                        selection: 9..9,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    d.editor.read(cx).value(),
+                    "Greetings!😀? world\n\nSecond paragraph.\n"
+                );
+                assert_eq!(d.live_undo.len(), 2);
+
+                // Undo `apply` edit.
+                assert!(d.live_history(false, window, cx));
+                assert_eq!(
+                    d.editor.read(cx).value(),
+                    "Hello!😀? world\n\nSecond paragraph.\n"
+                );
+                assert_eq!(d.live_undo.len(), 1);
+                assert_eq!(d.live_redo.len(), 1);
+
+                // Undo coalesced typing burst.
+                assert!(d.live_history(false, window, cx));
+                assert_eq!(d.editor.read(cx).value(), initial);
+                assert!(d.live_undo.is_empty());
+                assert_eq!(d.live_redo.len(), 2);
+
+                // Redo both steps.
+                assert!(d.live_history(true, window, cx));
+                assert_eq!(
+                    d.editor.read(cx).value(),
+                    "Hello!😀? world\n\nSecond paragraph.\n"
+                );
+                assert!(d.live_history(true, window, cx));
+                assert_eq!(
+                    d.editor.read(cx).value(),
+                    "Greetings!😀? world\n\nSecond paragraph.\n"
+                );
+                assert_eq!(d.live_undo.len(), 2);
+                assert!(d.live_redo.is_empty());
+
+                // Verify LIVE_UNDO_LIMIT is respected.
+                for i in 0..(LIVE_UNDO_LIMIT + 10) {
+                    d.live_push_undo(LiveUndoStep {
+                        range: 0..0,
+                        removed: String::new(),
+                        inserted: format!("{i}"),
+                        caret_before: 0,
+                        caret_after: 1,
+                    });
+                }
+                assert_eq!(d.live_undo.len(), LIVE_UNDO_LIMIT);
+
+                // Closing Live Preview drops the cached index and undo/redo stacks.
+                assert!(d.live_index.is_some());
+                d.live_close(window, cx);
+                assert!(d.live_index.is_none());
+                assert!(d.live_undo.is_empty());
+                assert!(d.live_redo.is_empty());
+            });
+        });
     }
 
     #[gpui_kit::test]

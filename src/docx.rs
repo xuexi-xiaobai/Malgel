@@ -8,8 +8,11 @@
 
 use std::{
     collections::HashMap,
-    io::{Cursor, Read as _, Write as _},
-    path::Path,
+    fs::{self, File, OpenOptions},
+    io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write as _},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use docx_rs::{
@@ -110,11 +113,66 @@ pub fn to_docx(
         };
     }
 
-    let mut out = Cursor::new(Vec::new());
+    let (temp, file) =
+        TempFile::create().map_err(|error| tr!("error.docx_write", error = error).to_string())?;
+    let mut packed = BufWriter::new(file);
     docx.build()
-        .pack(&mut out)
+        .pack(&mut packed)
         .map_err(|error| tr!("error.docx_write", error = error).to_string())?;
-    finish(out.into_inner()).map_err(|error| tr!("error.docx_write", error = error).to_string())
+    let mut file = packed
+        .into_inner()
+        .map_err(|error| tr!("error.docx_write", error = error.into_error()).to_string())?;
+    let capacity = file
+        .metadata()
+        .ok()
+        .and_then(|meta| usize::try_from(meta.len()).ok())
+        .unwrap_or(0);
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| tr!("error.docx_write", error = error).to_string())?;
+    // `file` moves into `finish` and closes before `temp` removes it (required on Windows).
+    let result = finish(BufReader::new(file), capacity)
+        .map_err(|error| tr!("error.docx_write", error = error).to_string());
+    drop(temp);
+    result
+}
+
+struct TempFile {
+    path: PathBuf,
+}
+
+impl TempFile {
+    fn create() -> std::io::Result<(Self, File)> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let path = dir.join(format!("malgel-docx-{pid}-{seq}-{nanos}.zip"));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => return Ok((Self { path }, file)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create temporary docx file",
+        ))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// Placeholder character style marking a formula image to be lowered by
@@ -134,9 +192,9 @@ const FOOTNOTE_NUMBER_STYLE: &str = "MalgelFootnoteNumber";
 /// - A footnote shows its number only where its text holds a
 ///   `<w:footnoteRef>`, which replaces the `FOOTNOTE_NUMBER_STYLE` run.
 /// - Table header rows, marked by `HEADER_ROW_MARKER`, repeat on every page.
-fn finish(docx: Vec<u8>) -> zip::result::ZipResult<Vec<u8>> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(docx))?;
-    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+fn finish(reader: impl Read + Seek, capacity: usize) -> zip::result::ZipResult<Vec<u8>> {
+    let mut archive = zip::ZipArchive::new(reader)?;
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::with_capacity(capacity)));
     for ix in 0..archive.len() {
         let mut file = archive.by_index(ix)?;
         let name = file.name().to_string();
@@ -879,14 +937,21 @@ impl Writer<'_> {
         if image.extension == "svg" {
             return typst_world::svg_to_png(image.bytes, RASTER_DENSITY / 2.).ok();
         }
-        let decoded = image::load_from_memory(&image.bytes).ok()?;
-        let (width, height) = (decoded.width(), decoded.height());
-        let png = if image.extension == "png" {
-            image.bytes
+        let (png, width, height) = if image.extension == "png" {
+            let (width, height) = match png_dimensions(&image.bytes) {
+                Some(dimensions) => dimensions,
+                None => {
+                    let decoded = image::load_from_memory(&image.bytes).ok()?;
+                    (decoded.width(), decoded.height())
+                }
+            };
+            (image.bytes, width, height)
         } else {
+            let decoded = image::load_from_memory(&image.bytes).ok()?;
+            let (width, height) = (decoded.width(), decoded.height());
             let mut out = Cursor::new(Vec::new());
             decoded.write_to(&mut out, image::ImageFormat::Png).ok()?;
-            out.into_inner()
+            (out.into_inner(), width, height)
         };
         // Pixels at 96 per inch, the web's assumption for untagged images.
         Some((png, width as f32 * 0.75, height as f32 * 0.75))
@@ -1024,11 +1089,19 @@ fn picture(png: Vec<u8>, width_pt: f32, height_pt: f32) -> Pic {
     )
 }
 
-/// Width and height from a PNG's header.
+/// Width and height from a valid PNG's IHDR header.
 fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
-    let width = u32::from_be_bytes(png.get(16..20)?.try_into().ok()?);
-    let height = u32::from_be_bytes(png.get(20..24)?.try_into().ok()?);
-    Some((width, height))
+    const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() < 33 || &png[..8] != SIGNATURE {
+        return None;
+    }
+    let ihdr_len = u32::from_be_bytes(png[8..12].try_into().ok()?);
+    if ihdr_len != 13 || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(png[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(png[20..24].try_into().ok()?);
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 fn quoted(paragraph: Paragraph) -> Paragraph {
@@ -1331,5 +1404,13 @@ mod tests {
         let png = math::render_png("x", math::MathStyle::Inline, 11., "#000000ff", 2.).unwrap();
         let (width, height) = png_dimensions(&png.png).unwrap();
         assert!(width > 0 && height > 0);
+        assert!(png_dimensions(b"not a png").is_none());
+        assert!(png_dimensions(&png.png[..24]).is_none());
+        let mut bad_chunk = png.png.clone();
+        bad_chunk[12..16].copy_from_slice(b"XXXX");
+        assert!(png_dimensions(&bad_chunk).is_none());
+        let mut zero_dim = png.png.clone();
+        zero_dim[16..20].copy_from_slice(&0u32.to_be_bytes());
+        assert!(png_dimensions(&zero_dim).is_none());
     }
 }

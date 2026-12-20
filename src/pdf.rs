@@ -6,7 +6,11 @@
 //! images are embedded. The compiler runs sealed: it sees only this document,
 //! its images and fonts.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    hash::{Hash as _, Hasher as _},
+    path::{Path, PathBuf},
+};
 
 use gpui_kit::{AssetSource as _, assets::AllAssets};
 use markdown::mdast::{AlignKind, Node};
@@ -95,6 +99,9 @@ pub fn to_typst(
         definitions: HashMap::new(),
         footnotes: HashMap::new(),
         images: 0,
+        image_paths: HashMap::new(),
+        image_hashes: HashMap::new(),
+        math_cache: HashMap::new(),
         list_depth: 0,
     };
     let body = writer.document(source);
@@ -153,6 +160,12 @@ struct Definition {
     url: String,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ImageKey {
+    Path(PathBuf),
+    Data(u64, usize),
+}
+
 struct Writer<'a> {
     base_dir: Option<&'a Path>,
     files: VirtualFiles,
@@ -160,6 +173,12 @@ struct Writer<'a> {
     /// Footnote bodies, already written as Typst, by identifier.
     footnotes: HashMap<String, String>,
     images: usize,
+    /// Virtual paths cached by resolved local path or `data:` URL hash.
+    image_paths: HashMap<ImageKey, Option<String>>,
+    /// Existing virtual file names grouped by content hash to avoid duplicate bytes.
+    image_hashes: HashMap<u64, Vec<String>>,
+    /// Cached Typst math markup (or error fallback) keyed by `(trimmed tex, style)`.
+    math_cache: HashMap<(String, MathStyle), String>,
     /// How many lists enclose the block being written.
     list_depth: usize,
 }
@@ -253,7 +272,7 @@ impl Writer<'_> {
             ),
             Node::Paragraph(paragraph) => {
                 if let Some(tex) = display_math_source(text) {
-                    return Some(display_math(tex));
+                    return Some(self.display_math(tex));
                 }
                 if let [Node::Image(image)] = paragraph.children.as_slice() {
                     return Some(self.block_image(&image.url, &image.alt));
@@ -339,7 +358,7 @@ impl Writer<'_> {
                 ),
                 _ => format!("#raw(block: true, {})", string_literal(&code.value)),
             },
-            Node::Math(math) => display_math(&math.value),
+            Node::Math(math) => self.display_math(&math.value),
             Node::Table(table) => {
                 let columns = table.align.len().max(1);
                 let align = table
@@ -511,7 +530,7 @@ impl Writer<'_> {
                 let end = node.position().map_or(0, |position| position.end.offset);
                 let following = source.get(end..).and_then(|rest| rest.chars().next());
                 if is_inline_math(&math.value, following) {
-                    inline_math(&math.value)
+                    self.inline_math(&math.value)
                 } else {
                     escape_markup(text)
                 }
@@ -583,12 +602,62 @@ impl Writer<'_> {
         }
     }
 
-    /// Embed the image at `url`, returning its virtual path.
+    /// Embed the image at `url`, returning its virtual path. Identical paths,
+    /// `data:` URLs, or image bytes within one export reuse the same virtual file.
     fn embed(&mut self, url: &str) -> Option<String> {
-        let image = images::load(url, self.base_dir)?;
+        if let Some(data) = url.strip_prefix("data:") {
+            let key = ImageKey::Data(bytes_hash(data.as_bytes()), data.len());
+            if let Some(cached) = self.image_paths.get(&key) {
+                return cached.clone();
+            }
+            let virtual_path = self.store_image(images::load(url, self.base_dir));
+            self.image_paths.insert(key, virtual_path.clone());
+            return virtual_path;
+        }
+
+        let path = images::local_path(url, self.base_dir)?;
+        let raw_key = ImageKey::Path(path.clone());
+        if let Some(cached) = self.image_paths.get(&raw_key) {
+            return cached.clone();
+        }
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let canonical_key = (canonical != path).then_some(ImageKey::Path(canonical));
+        if let Some(cached) = canonical_key
+            .as_ref()
+            .and_then(|key| self.image_paths.get(key))
+            .cloned()
+        {
+            self.image_paths.insert(raw_key, cached.clone());
+            return cached;
+        }
+
+        let virtual_path = self.store_image(images::load(url, self.base_dir));
+        if let Some(key) = canonical_key {
+            self.image_paths.insert(key, virtual_path.clone());
+        }
+        self.image_paths.insert(raw_key, virtual_path.clone());
+        virtual_path
+    }
+
+    fn store_image(&mut self, image: Option<images::ImageData>) -> Option<String> {
+        let image = image?;
+        let hash = bytes_hash(&image.bytes);
+        if let Some(name) = self.image_hashes.get(&hash).and_then(|names| {
+            names.iter().find(|name| {
+                self.files
+                    .get(name.as_str())
+                    .is_some_and(|existing| existing.as_slice() == image.bytes.as_slice())
+            })
+        }) {
+            return Some(format!("/{name}"));
+        }
         self.images += 1;
         let name = format!("image-{}.{}", self.images, image.extension);
         self.files.insert(name.clone(), Bytes::new(image.bytes));
+        self.image_hashes
+            .entry(hash)
+            .or_default()
+            .push(name.clone());
         Some(format!("/{name}"))
     }
 
@@ -647,6 +716,43 @@ impl Writer<'_> {
         }
         string_literal(&format!("/{name}"))
     }
+
+    /// Typst math for a LaTeX formula, or its source in red if it can't be read.
+    fn math(&mut self, tex: &str, display: bool) -> String {
+        let style = if display {
+            MathStyle::Display
+        } else {
+            MathStyle::Inline
+        };
+        let key = (tex.trim().to_string(), style);
+        if let Some(cached) = self.math_cache.get(&key) {
+            return cached.clone();
+        }
+        let markup = match crate::math::checked_typst(&key.0, style) {
+            Ok(math) if display => format!("$ {math} $"),
+            Ok(math) => format!("${math}$"),
+            Err(_) => format!(
+                "#text(fill: rgb(\"#d1242f\"), raw({}))",
+                string_literal(&key.0)
+            ),
+        };
+        self.math_cache.insert(key, markup.clone());
+        markup
+    }
+
+    fn display_math(&mut self, tex: &str) -> String {
+        self.math(tex, true)
+    }
+
+    fn inline_math(&mut self, tex: &str) -> String {
+        self.math(tex, false)
+    }
+}
+
+fn bytes_hash(bytes: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn node_source<'a>(node: &Node, source: &'a str) -> &'a str {
@@ -671,31 +777,6 @@ fn missing_image(alt: &str) -> String {
     } else {
         format!("#emph[{}]", escape_markup(alt))
     }
-}
-
-/// Typst math for a LaTeX formula, or its source in red if it can't be read.
-fn math(tex: &str, display: bool) -> String {
-    let style = if display {
-        MathStyle::Display
-    } else {
-        MathStyle::Inline
-    };
-    match crate::math::checked_typst(tex, style) {
-        Ok(math) if display => format!("$ {math} $"),
-        Ok(math) => format!("${math}$"),
-        Err(_) => format!(
-            "#text(fill: rgb(\"#d1242f\"), raw({}))",
-            string_literal(tex.trim())
-        ),
-    }
-}
-
-fn display_math(tex: &str) -> String {
-    math(tex, true)
-}
-
-fn inline_math(tex: &str) -> String {
-    math(tex, false)
 }
 
 /// Top-level `key: value` pairs of YAML front matter, as shown in the
@@ -853,6 +934,32 @@ $$\frac{1}{$$
         );
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(pdf.is_ok(), "{pdf:?}");
+    }
+
+    #[test]
+    fn deduplicates_images_and_caches_math() {
+        let dir = std::env::temp_dir().join(format!("malgel-pdf-dedup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><circle cx="4" cy="4" r="4"/></svg>"#;
+        std::fs::write(dir.join("dot.svg"), svg).unwrap();
+        std::fs::write(dir.join("copy.svg"), svg).unwrap();
+        let source = "![first](dot.svg)\n\ninline ![second](./dot.svg) and ![third](copy.svg) and \
+                      <img src=\"dot.svg\" alt=\"sized\" width=\"40\">\n\n\
+                      $x^2$ and $ x^2 $\n\n$$x^2$$\n\n$$\\frac{1}{$$\n\n$$\\frac{1}{$$\n";
+        let (markup, files) = to_typst(source, "t", Some(&dir), Paper::A4);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(markup.matches("/image-1.svg").count(), 4);
+        for alt in ["first", "second", "third", "sized"] {
+            assert!(markup.contains(alt), "{alt} missing from {markup}");
+        }
+        assert!(markup.contains("width: 30.0pt"));
+        assert_eq!(
+            markup
+                .matches("#text(fill: rgb(\"#d1242f\"), raw(\"\\\\frac{1}{\"))")
+                .count(),
+            2
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 use std::{
     cell::Cell,
     collections::HashSet,
+    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -16,7 +17,7 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, EntityId, ExternalPaths, FocusHandle, Focusable,
     FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     PathPromptOptions, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, WindowBounds,
+    Subscription, Task, UniformListScrollHandle, Window, WindowBounds,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, IndexPath, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
@@ -39,7 +40,7 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px, rems, rgb,
+    px, rems, rgb, uniform_list,
 };
 
 use crate::{
@@ -105,6 +106,7 @@ pub struct Workspace {
     documents: Vec<Entity<DocumentView>>,
     active: usize,
     headings: Entity<CommandState>,
+    outline_scroll: UniformListScrollHandle,
     file_tree: Entity<FileTree>,
     app_menu_bar: Entity<AppMenuBar>,
 
@@ -181,6 +183,7 @@ impl Workspace {
             documents: Vec::new(),
             active: 0,
             headings,
+            outline_scroll: UniformListScrollHandle::new(),
             file_tree,
             app_menu_bar,
             window_title: String::new(),
@@ -1710,16 +1713,100 @@ impl Workspace {
     fn render_outline(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let doc = self.active_document().read(cx);
-        let outline = doc.analysis().outline.clone();
+        let analysis = Arc::clone(doc.analysis());
+        let count = analysis.outline.len();
         let current = doc.current_heading(cx);
-        let min_level = outline
+        let min_level = analysis
+            .outline
             .iter()
             .map(|heading| heading.level)
             .min()
             .unwrap_or(1);
+        let (sidebar_bg, active_bg, foreground, muted, hover) = (
+            theme.sidebar,
+            theme.list_active,
+            theme.foreground,
+            theme.muted_foreground,
+            theme.list_hover,
+        );
+
+        let body = if count == 0 {
+            div()
+                .id("outline-body")
+                .flex_1()
+                .min_h_0()
+                .px_1()
+                .pb_2()
+                .child(
+                    div()
+                        .p_3()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(tr!("outline.empty")),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("outline-body")
+                .flex_1()
+                .min_h_0()
+                .px_1()
+                .pb_2()
+                .child(
+                    uniform_list(
+                        "outline",
+                        count,
+                        cx.processor(move |_, range: Range<usize>, _, cx| {
+                            range
+                                .filter_map(|ix| {
+                                    let heading = analysis.outline.get(ix)?;
+                                    let active = Some(ix) == current;
+                                    let indent = px(10.
+                                        + 12. * f32::from(heading.level.saturating_sub(min_level)));
+                                    Some(
+                                        div()
+                                            .id(("heading", ix))
+                                            .w_full()
+                                            .flex_none()
+                                            .py_1()
+                                            .pr_2()
+                                            .pl(indent)
+                                            .rounded_md()
+                                            .text_sm()
+                                            .truncate()
+                                            .cursor_pointer()
+                                            .when(heading.level <= min_level, |this| {
+                                                this.font_weight(FontWeight::MEDIUM)
+                                            })
+                                            .when(active, |this| {
+                                                this.bg(active_bg).text_color(foreground)
+                                            })
+                                            .when(!active, |this| {
+                                                this.text_color(muted)
+                                                    .hover(move |style| style.bg(hover))
+                                            })
+                                            .child(heading.text.clone())
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.with_active(window, cx, |doc, window, cx| {
+                                                    doc.reveal_heading(ix, window, cx)
+                                                });
+                                            }))
+                                            .into_any_element(),
+                                    )
+                                })
+                                .collect::<Vec<gpui_kit::AnyElement>>()
+                        }),
+                    )
+                    .size_full()
+                    .track_scroll(&self.outline_scroll),
+                )
+                .vertical_scrollbar(&self.outline_scroll)
+                .into_any_element()
+        };
+
         v_flex()
             .size_full()
-            .bg(theme.sidebar)
+            .bg(sidebar_bg)
             .child(
                 div()
                     .h(px(32.))
@@ -1729,59 +1816,10 @@ impl Workspace {
                     .px_3()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted)
                     .child("OUTLINE"),
             )
-            .child(
-                v_flex()
-                    .id("outline")
-                    .flex_1()
-                    .min_h_0()
-                    .px_1()
-                    .pb_2()
-                    .overflow_y_scrollbar()
-                    .when(outline.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .p_3()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(tr!("outline.empty")),
-                        )
-                    })
-                    .children(outline.into_iter().enumerate().map(|(ix, heading)| {
-                        let theme = cx.theme();
-                        let active = Some(ix) == current;
-                        div()
-                            .id(("heading", ix))
-                            .flex_none()
-                            .py_1()
-                            .pr_2()
-                            .pl(px(
-                                10. + 12. * f32::from(heading.level.saturating_sub(min_level))
-                            ))
-                            .rounded_md()
-                            .text_sm()
-                            .truncate()
-                            .cursor_pointer()
-                            .when(heading.level <= min_level, |this| {
-                                this.font_weight(FontWeight::MEDIUM)
-                            })
-                            .when(active, |this| {
-                                this.bg(theme.list_active).text_color(theme.foreground)
-                            })
-                            .when(!active, |this| {
-                                this.text_color(theme.muted_foreground)
-                                    .hover(|style| style.bg(theme.list_hover))
-                            })
-                            .child(heading.text.clone())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.with_active(window, cx, |doc, window, cx| {
-                                    doc.reveal_heading(ix, window, cx)
-                                });
-                            }))
-                    })),
-            )
+            .child(body)
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {

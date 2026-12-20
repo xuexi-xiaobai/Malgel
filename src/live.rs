@@ -36,10 +36,8 @@ use crate::{
     live_table,
 };
 
-/// The top-level blocks of `source`, as byte ranges, without the line
-/// break a list followed by a blank line ends in.
-pub fn blocks(source: &str) -> Vec<Range<usize>> {
-    let Ok(Node::Root(root)) = markdown::to_mdast(source, &preview_parse_options()) else {
+fn blocks_in(root: &Node, source: &str) -> Vec<Range<usize>> {
+    let Node::Root(root) = root else {
         return Vec::new();
     };
     root.children
@@ -51,6 +49,27 @@ pub fn blocks(source: &str) -> Vec<Range<usize>> {
             Some(position.start.offset..end)
         })
         .collect()
+}
+
+/// The top-level blocks of `source`, as byte ranges, without the line
+/// break a list followed by a blank line ends in.
+pub fn blocks(source: &str) -> Vec<Range<usize>> {
+    let Ok(root) = markdown::to_mdast(source, &preview_parse_options()) else {
+        return Vec::new();
+    };
+    blocks_in(&root, source)
+}
+
+/// Top-level blocks and editable parts of `source`, computed from a single
+/// markdown parse.
+pub fn blocks_and_editables(source: &str) -> (Vec<Range<usize>>, Vec<Editable>) {
+    let Ok(root) = markdown::to_mdast(source, &preview_parse_options()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let blocks = blocks_in(&root, source);
+    let mut editables = Vec::new();
+    collect(&root, source, &mut editables);
+    (blocks, editables)
 }
 
 /// Which of the top-level blocks `old` (of `old_source`) an edit replaced,
@@ -189,6 +208,7 @@ fn is_alert(source: &str, range: &Range<usize>) -> bool {
 }
 
 /// The parts of `source` the editor can stand in for, in order.
+#[cfg(test)]
 pub fn editables(source: &str) -> Vec<Editable> {
     let mut out = Vec::new();
     if let Ok(root) = markdown::to_mdast(source, &preview_parse_options()) {
@@ -348,16 +368,27 @@ pub fn cell_range(source: &str, cell: &Node) -> Range<usize> {
 }
 
 /// The part of `source` to edit for a caret at `offset`.
+#[cfg(test)]
 pub fn editable_at(source: &str, offset: usize) -> Editable {
+    let (blocks, all) = blocks_and_editables(source);
+    editable_at_in(source, &blocks, &all, offset)
+}
+
+/// The part of `source` to edit for a caret at `offset`, using precomputed
+/// `blocks` and `all` editables.
+pub fn editable_at_in(
+    source: &str,
+    blocks: &[Range<usize>],
+    all: &[Editable],
+    offset: usize,
+) -> Editable {
     let offset = offset.min(source.len());
-    let all = editables(source);
     if let Some(editable) = all
         .iter()
         .find(|editable| editable.range.start <= offset && offset <= editable.range.end)
     {
         return editable.clone();
     }
-    let blocks = blocks(source);
     if let Some(block) = blocks
         .iter()
         .find(|block| block.start <= offset && offset <= block.end)
@@ -464,8 +495,15 @@ pub enum Direction {
 
 /// The part to edit next, moving from `current` by an arrow key past its
 /// edge.
+#[cfg(test)]
 pub fn neighbor(source: &str, current: &Editable, direction: Direction) -> Option<Editable> {
     let all = editables(source);
+    neighbor_in(&all, current, direction)
+}
+
+/// The part to edit next, moving from `current` by an arrow key past its
+/// edge, using precomputed `all` editables.
+pub fn neighbor_in(all: &[Editable], current: &Editable, direction: Direction) -> Option<Editable> {
     if let Target::Cell { table, row, col } = &current.target
         && matches!(direction, Direction::Up | Direction::Down)
     {
@@ -1085,6 +1123,22 @@ impl TablePlugin {
     }
 }
 
+/// Cheap check matching `TableModel::has_empty_row()` directly on the AST
+/// without allocating a full `TableModel`.
+fn table_has_empty_row(node: &Node, source: &str) -> bool {
+    let Node::Table(table) = node else {
+        return false;
+    };
+    table.children.iter().any(|row| {
+        row.children().is_none_or(|cells| {
+            cells.iter().all(|cell| {
+                let range = cell_range(source, cell);
+                source.get(range).unwrap_or_default().trim().is_empty()
+            })
+        })
+    })
+}
+
 impl MarkdownPlugin for TablePlugin {
     fn is_block(&self) -> bool {
         true
@@ -1096,10 +1150,10 @@ impl MarkdownPlugin for TablePlugin {
 
     fn parse(&self, node: &Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
         self.state.get()?;
-        let model = live_table::shown(node, cx.source(), cx.offset())?;
-        if !model.has_empty_row() {
+        if !table_has_empty_row(node, cx.source()) {
             return None;
         }
+        let model = live_table::shown(node, cx.source(), cx.offset())?;
         let text = cx.node_source(node).unwrap_or_default().to_string();
         Some(MarkdownNode::new("live-table", model).markdown(text))
     }
@@ -1303,5 +1357,34 @@ mod tests {
             clean_companion_markdown("$$\n> x^2\n> $$", 2, true),
             "$$\nx^2\n$$"
         );
+    }
+
+    #[test]
+    fn blocks_and_editables_matches_separate_calls() {
+        let (combined_blocks, combined_editables) = blocks_and_editables(DOC);
+        assert_eq!(combined_blocks, blocks(DOC));
+        assert_eq!(combined_editables, editables(DOC));
+    }
+
+    #[test]
+    fn table_empty_row_matches_model() {
+        let cases = [
+            "| A | B |\n|---|---|\n| x |   |\n",
+            "| A | B |\n|---|---|\n|   |   |\n",
+            "|   |   |\n|---|---|\n| x | y |\n",
+            "| A | B |\n|---|---|\n|   | y |\n",
+            "| A | B |\n|---|---|\n| \t |   |\n",
+            "Not a table.\n",
+        ];
+        for source in cases {
+            let Ok(Node::Root(root)) = markdown::to_mdast(source, &preview_parse_options()) else {
+                panic!("failed to parse {source:?}");
+            };
+            for node in &root.children {
+                let expected =
+                    live_table::shown(node, source, 0).is_some_and(|model| model.has_empty_row());
+                assert_eq!(table_has_empty_row(node, source), expected, "{source:?}");
+            }
+        }
     }
 }

@@ -235,14 +235,16 @@ impl Exporter {
         replacements.sort_by_key(|replacement| replacement.range.start);
 
         let nonce = content_hash(source);
+        let prefix = format!("MALGEL{nonce:x}X");
         let mut rewritten = String::with_capacity(source.len());
-        let mut tokens = Vec::new();
+        let mut tokens = Vec::with_capacity(replacements.len());
         let mut copied = 0;
-        for (ix, replacement) in replacements.into_iter().enumerate() {
+        for replacement in replacements {
             if replacement.range.start < copied {
                 continue;
             }
-            let token = format!("MALGEL{nonce:x}X{ix}Z");
+            let ix = tokens.len();
+            let token = format!("{prefix}{ix}Z");
             rewritten.push_str(&source[copied..replacement.range.start]);
             if replacement.block {
                 push_block_token(&mut rewritten, source, &replacement.range, &token);
@@ -250,20 +252,12 @@ impl Exporter {
                 rewritten.push_str(&token);
             }
             copied = replacement.range.end;
-            tokens.push((token, replacement.block, replacement.html));
+            tokens.push((replacement.block, replacement.html));
         }
         rewritten.push_str(&source[copied..]);
 
-        let mut html = compile(&rewritten);
-        for (token, block, replacement) in tokens {
-            let paragraph = format!("<p>{token}</p>");
-            if block && html.contains(&paragraph) {
-                html = html.replacen(&paragraph, &replacement, 1);
-            } else {
-                html = html.replacen(&token, &replacement, 1);
-            }
-        }
-        html
+        let html = compile(&rewritten);
+        replace_tokens(&html, &prefix, tokens)
     }
 
     fn collect(&mut self, node: &Node, source: &str, out: &mut Vec<Replacement>) {
@@ -494,6 +488,68 @@ fn clipboard_formula(tex: &str, style: MathStyle, size: f32, element: &str) -> S
     }
 }
 
+/// Replace all `{prefix}{ix}Z` placeholders in a single linear pass,
+/// preserving standalone paragraph unwrapping for block replacements and
+/// handling tokens emitted out of source order (such as footnotes).
+fn replace_tokens(html: &str, prefix: &str, tokens: Vec<(bool, String)>) -> String {
+    if tokens.is_empty() {
+        return html.to_string();
+    }
+    let extra: usize = tokens
+        .iter()
+        .map(|(_, replacement)| replacement.len())
+        .sum();
+    let mut out = String::with_capacity(html.len().saturating_add(extra));
+    let mut consumed = vec![false; tokens.len()];
+    let mut copied = 0;
+    let mut search = 0;
+
+    while let Some(rel) = html[search..].find(prefix) {
+        let start = search + rel;
+        let after_prefix = start + prefix.len();
+        let digits_len = html[after_prefix..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        let end_z = after_prefix + digits_len;
+        if digits_len == 0
+            || (digits_len > 1 && html.as_bytes()[after_prefix] == b'0')
+            || !html[end_z..].starts_with('Z')
+        {
+            search = after_prefix;
+            continue;
+        }
+        let token_end = end_z + 1;
+        let Ok(ix) = html[after_prefix..end_z].parse::<usize>() else {
+            search = token_end;
+            continue;
+        };
+        let Some((block, replacement)) = tokens.get(ix) else {
+            search = token_end;
+            continue;
+        };
+        if consumed[ix] {
+            search = token_end;
+            continue;
+        }
+        consumed[ix] = true;
+        let (replace_start, replace_end) = if *block
+            && html[copied..start].ends_with("<p>")
+            && html[token_end..].starts_with("</p>")
+        {
+            (start - 3, token_end + 4)
+        } else {
+            (start, token_end)
+        };
+        out.push_str(&html[copied..replace_start]);
+        out.push_str(replacement);
+        copied = replace_end;
+        search = replace_end;
+    }
+    out.push_str(&html[copied..]);
+    out
+}
+
 /// Place a block's token on a line of its own, so the compiler neither joins
 /// it to a neighboring paragraph nor mistakes it for part of one.
 fn push_block_token(out: &mut String, source: &str, range: &Range<usize>, token: &str) {
@@ -691,6 +747,31 @@ mod tests {
         let clip = to_clipboard_html(source, None);
         assert_eq!(clip.matches("<img src=\"data:image/png;base64,").count(), 2);
         assert!(!clip.contains("<svg"));
+    }
+
+    #[test]
+    fn replaces_tokens_in_single_pass() {
+        let prefix = "MALGELabcX";
+        let tokens = vec![
+            (true, "<div>zero</div>".to_string()),
+            (false, "<span>one</span>".to_string()),
+            (true, "<section>two</section>".to_string()),
+        ];
+        let html = "MALGELabcXnope <p>MALGELabcX2Z</p> <b>MALGELabcX1Z</b> \
+                    MALGELabcX00Z MALGELabcX9Z MALGELabcX0Z MALGELabcX0Z";
+        let replaced = replace_tokens(html, prefix, tokens);
+        assert_eq!(
+            replaced,
+            "MALGELabcXnope <section>two</section> <b><span>one</span></b> \
+             MALGELabcX00Z MALGELabcX9Z <div>zero</div> MALGELabcX0Z"
+        );
+        // A block token without a surrounding `<p>...</p>` replaces only the token.
+        let unwrapped = replace_tokens(
+            "<li>MALGELabcX0Z</li>",
+            prefix,
+            vec![(true, "<div>block</div>".to_string())],
+        );
+        assert_eq!(unwrapped, "<li><div>block</div></li>");
     }
 
     #[test]

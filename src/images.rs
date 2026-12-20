@@ -100,21 +100,101 @@ fn data_url_bytes(data: &str) -> Option<(Vec<u8>, &str)> {
     Some((bytes, mime))
 }
 
+const DATA_URL_CACHE_MAX_ENTRIES: usize = 128;
+const DATA_URL_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+struct CachedDataImage {
+    image: Arc<Image>,
+    bytes: usize,
+    last_used: u64,
+}
+
+struct DataUrlCache {
+    entries: HashMap<u64, CachedDataImage>,
+    total_bytes: usize,
+    clock: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl DataUrlCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            clock: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn get(&mut self, key: u64) -> Option<Arc<Image>> {
+        let tick = self.clock + 1;
+        let entry = self.entries.get_mut(&key)?;
+        self.clock = tick;
+        entry.last_used = tick;
+        Some(entry.image.clone())
+    }
+
+    fn insert(&mut self, key: u64, image: Arc<Image>, bytes: usize) {
+        if self.max_entries == 0 || bytes > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        let tick = self.next_tick();
+        self.entries.insert(
+            key,
+            CachedDataImage {
+                image,
+                bytes,
+                last_used: tick,
+            },
+        );
+        self.total_bytes += bytes;
+        while self.entries.len() > self.max_entries || self.total_bytes > self.max_bytes {
+            let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
 fn decode_data_url(data: &str) -> Option<Arc<Image>> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<Image>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<DataUrlCache>> = OnceLock::new();
     let key = content_hash(data);
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(image) = cache.lock().ok()?.get(&key) {
-        return Some(image.clone());
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new(DataUrlCache::new(
+            DATA_URL_CACHE_MAX_ENTRIES,
+            DATA_URL_CACHE_MAX_BYTES,
+        ))
+    });
+    if let Some(image) = cache.lock().ok()?.get(key) {
+        return Some(image);
     }
 
     let (bytes, mime) = data_url_bytes(data)?;
     let format = ImageFormat::from_mime_type(mime)
         .or_else(|| (mime == "image/svg").then_some(ImageFormat::Svg))?;
 
+    let byte_len = bytes.len();
     let image = Arc::new(Image::from_bytes(format, bytes));
     if let Ok(mut cache) = cache.lock() {
-        cache.insert(key, image.clone());
+        cache.insert(key, image.clone(), byte_len);
     }
     Some(image)
 }
@@ -208,5 +288,54 @@ mod tests {
         assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(decode_base64("aGk").unwrap(), b"hi");
         assert!(decode_base64("a$b").is_none());
+    }
+
+    fn test_image(seed: u8, len: usize) -> Arc<Image> {
+        Arc::new(Image::from_bytes(ImageFormat::Png, vec![seed; len]))
+    }
+
+    #[test]
+    fn data_url_cache_evicts_lru_by_entry_count() {
+        let mut cache = DataUrlCache::new(2, 1024);
+        cache.insert(1, test_image(1, 4), 4);
+        cache.insert(2, test_image(2, 4), 4);
+        assert!(cache.get(1).is_some());
+        cache.insert(3, test_image(3, 4), 4);
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(3).is_some());
+        assert_eq!(cache.total_bytes, 8);
+    }
+
+    #[test]
+    fn data_url_cache_evicts_lru_by_byte_budget() {
+        let mut cache = DataUrlCache::new(10, 10);
+        cache.insert(1, test_image(1, 4), 4);
+        cache.insert(2, test_image(2, 4), 4);
+        assert!(cache.get(1).is_some());
+        cache.insert(3, test_image(3, 5), 5);
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(3).is_some());
+        assert_eq!(cache.total_bytes, 9);
+    }
+
+    #[test]
+    fn data_url_cache_skips_oversized_entry_without_evicting() {
+        let mut cache = DataUrlCache::new(4, 10);
+        cache.insert(1, test_image(1, 6), 6);
+        cache.insert(2, test_image(2, 12), 12);
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_none());
+        assert_eq!(cache.total_bytes, 6);
+    }
+
+    #[test]
+    fn data_url_cache_replaces_existing_key_byte_count() {
+        let mut cache = DataUrlCache::new(4, 10);
+        cache.insert(1, test_image(1, 4), 4);
+        cache.insert(1, test_image(1, 7), 7);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.total_bytes, 7);
     }
 }

@@ -85,6 +85,7 @@ pub const NO_CELL: (usize, usize) = (usize::MAX, usize::MAX);
 
 impl TableModel {
     /// Whether a row has nothing in any of its cells.
+    #[cfg(test)]
     pub fn has_empty_row(&self) -> bool {
         self.rows
             .iter()

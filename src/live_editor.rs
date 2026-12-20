@@ -86,7 +86,7 @@ struct Cell {
     row: usize,
     col: usize,
     start: usize,
-    display: Display,
+    display: Arc<Display>,
 }
 
 /// What a click in Live Preview landed on.
@@ -145,10 +145,13 @@ pub struct LiveEditor {
     frame: Frame,
     origin: usize,
     /// Where the last frame laid out the text, and how it maps.
-    drawn: Option<(LeafGeometry, Display)>,
+    drawn: Option<(LeafGeometry, Arc<Display>)>,
     /// The table cells drawn besides, and where they were laid out.
     cells: Vec<Cell>,
     cell_geometry: HashMap<u64, LeafGeometry>,
+    /// Cached inactive table cell displays keyed by `(row, col)` with the
+    /// cell's raw text so unchanged cells skip re-parsing on every render.
+    table_cell_cache: HashMap<(usize, usize), (String, Arc<Display>)>,
     /// Where the editor was drawn.
     bounds: Option<Bounds<Pixels>>,
     /// Generation of the currently open editable target; stale companion
@@ -209,6 +212,7 @@ impl LiveEditor {
             drawn: None,
             cells: Vec::new(),
             cell_geometry: HashMap::new(),
+            table_cell_cache: HashMap::new(),
             bounds: None,
             generation: 0,
             extensions: None,
@@ -286,6 +290,7 @@ impl LiveEditor {
         if !matches!(frame, Frame::Table(_)) {
             self.cell_anchor = None;
             self.selecting = false;
+            self.table_cell_cache.clear();
         }
         self.cell_head = None;
         self.text = text;
@@ -1157,14 +1162,10 @@ impl LiveEditor {
         &mut self,
         bounds: Bounds<Pixels>,
         mut leaves: HashMap<u64, LeafGeometry>,
+        display: Arc<Display>,
         cx: &mut Context<Self>,
     ) {
         self.bounds = Some(bounds);
-        let display = if self.concealed {
-            Display::new(&self.text, &self.analysis, None)
-        } else {
-            self.display()
-        };
         self.drawn = leaves
             .remove(&ACTIVE_LEAF)
             .map(|geometry| (geometry, display));
@@ -1391,7 +1392,14 @@ fn table_with(
     active: Option<&Paragraph>,
     highlight: Hsla,
     math_colors: (Hsla, Hsla),
+    mut cache: Option<&mut HashMap<(usize, usize), (String, Arc<Display>)>>,
 ) -> (BlockNode, Vec<Cell>) {
+    if let Some(cache) = cache.as_deref_mut() {
+        let total_cells: usize = model.rows.iter().map(Vec::len).sum();
+        if cache.len() > total_cells {
+            cache.retain(|&(row, col), _| model.rows.get(row).is_some_and(|r| col < r.len()));
+        }
+    }
     let mut rows = Vec::with_capacity(model.rows.len());
     let mut leaves = Vec::new();
     for (row_ix, row) in model.rows.iter().enumerate() {
@@ -1401,8 +1409,22 @@ fn table_with(
                 cells.push(active.clone());
                 continue;
             }
-            let analysis = live_inline::analyze(&cell.text, Mode::Prose);
-            let shown = Display::new(&cell.text, &analysis, None);
+            let shown = if let Some(cache) = cache.as_deref_mut() {
+                if let Some((_, display)) = cache
+                    .get(&(row_ix, col))
+                    .filter(|(cached, _)| cached == &cell.text)
+                {
+                    Arc::clone(display)
+                } else {
+                    let analysis = live_inline::analyze(&cell.text, Mode::Prose);
+                    let shown = Arc::new(Display::new(&cell.text, &analysis, None));
+                    cache.insert((row_ix, col), (cell.text.clone(), Arc::clone(&shown)));
+                    shown
+                }
+            } else {
+                let analysis = live_inline::analyze(&cell.text, Mode::Prose);
+                Arc::new(Display::new(&cell.text, &analysis, None))
+            };
             let key = cell_leaf(row_ix, col);
             cells.push(paragraph(&shown, key, highlight, math_colors));
             leaves.push(Cell {
@@ -1421,7 +1443,7 @@ fn table_with(
 
 /// The table `model`, with no cell being edited, as the editor draws it.
 pub fn table(model: &TableModel, highlight: Hsla, math_colors: (Hsla, Hsla)) -> BlockNode {
-    table_with(model, None, highlight, math_colors).0
+    table_with(model, None, highlight, math_colors, None).0
 }
 
 impl LiveEditor {
@@ -1490,11 +1512,11 @@ impl Render for LiveEditor {
             self.blink = None;
             self.caret_on = false;
         }
-        let display = if self.concealed {
+        let display = Arc::new(if self.concealed {
             Display::new(&self.text, &self.analysis, None)
         } else {
             self.display()
-        };
+        });
         let theme = cx.theme();
         let (selection_color, caret_color, muted_fg) =
             (theme.selection, theme.caret, theme.muted_foreground);
@@ -1572,7 +1594,13 @@ impl Render for LiveEditor {
                 Neighbor::None,
             ),
             Frame::Table(model) => {
-                let (table, cells) = table_with(model, Some(&text), highlight, colors);
+                let (table, cells) = table_with(
+                    model,
+                    Some(&text),
+                    highlight,
+                    colors,
+                    Some(&mut self.table_cell_cache),
+                );
                 self.cells = cells;
                 (table, Neighbor::None)
             }
@@ -1591,6 +1619,7 @@ impl Render for LiveEditor {
             child: Some(element),
             decorations,
             editor: cx.entity(),
+            display: Some(display),
             caret,
             selection: selection_color,
         };
@@ -1910,6 +1939,9 @@ struct Probe {
     child: Option<AnyElement>,
     decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>>,
     editor: Entity<LiveEditor>,
+    /// The `Display` built during `render()` for this frame, shared with
+    /// `LiveEditor::drawn()` so `prepaint` does not rebuild it.
+    display: Option<Arc<Display>>,
     /// Where the caret is in the text drawn, and its color.
     caret: Option<(usize, Hsla)>,
     /// The color selected table cells are washed with.
@@ -1966,8 +1998,9 @@ impl Element for Probe {
             let offset = (geometry.line_height() - height) / 2.;
             Some((point(at.x, at.y + offset), height))
         });
+        let display = self.display.take().expect("laid out once");
         let cells = self.editor.update(cx, |editor, cx| {
-            editor.drawn(bounds, leaves, cx);
+            editor.drawn(bounds, leaves, display, cx);
             editor.selected_cell_bounds()
         });
         (caret, cells)

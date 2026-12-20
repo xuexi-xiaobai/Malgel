@@ -15,8 +15,8 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, CursorStyle, FocusHandle, Focusable,
     FontWeight, Global, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PinchEvent, Pixels, Point,
-    Render, ScrollDelta, ScrollEvent, SharedString, Size, Styled as _, Task, Window, WindowBounds,
-    WindowKind, WindowOptions, actions,
+    Render, RenderImage, ScrollDelta, ScrollEvent, SharedString, Size, Styled as _, Task, Window,
+    WindowBounds, WindowKind, WindowOptions, actions,
     assets::IconName,
     base::ElementExt as _,
     component::{
@@ -171,7 +171,7 @@ struct Drawn {
 /// The part of the diagram in view, drawn sharply for one zoom and place.
 struct Sharp {
     view: View,
-    image: Arc<Image>,
+    image: Arc<RenderImage>,
 }
 
 /// What the viewport shows: the zoom (window pixels per diagram pixel) and
@@ -224,7 +224,18 @@ impl DiagramViewer {
             this.draw(cx);
         });
         let handle = window.window_handle();
-        cx.on_release(move |_, cx| {
+        cx.on_release(move |this, cx| {
+            if let Some(old) = this.sharp.take() {
+                cx.drop_image(old.image, None);
+            }
+            if let Some(Ok(old_drawn)) = this.diagram.take()
+                && Arc::strong_count(&old_drawn) == 1
+                && Arc::strong_count(&old_drawn.image) == 1
+            {
+                let image = old_drawn.image.clone();
+                drop(old_drawn);
+                image.remove_asset(cx);
+            }
             if cx.has_global::<ViewerWindows>() {
                 let windows = cx.global_mut::<ViewerWindows>();
                 if windows.0.get(&key) == Some(&handle) {
@@ -279,8 +290,17 @@ impl DiagramViewer {
             let diagram = task.await;
             _ = this.update(cx, |this, cx| {
                 let first = this.diagram.is_none();
-                this.diagram = Some(diagram);
-                this.sharp = None;
+                if let Some(Ok(old_drawn)) = this.diagram.replace(diagram)
+                    && Arc::strong_count(&old_drawn) == 1
+                    && Arc::strong_count(&old_drawn.image) == 1
+                {
+                    let image = old_drawn.image.clone();
+                    drop(old_drawn);
+                    image.remove_asset(cx);
+                }
+                if let Some(old) = this.sharp.take() {
+                    cx.drop_image(old.image, None);
+                }
                 if first {
                     this.fitted = true;
                 }
@@ -402,19 +422,22 @@ impl DiagramViewer {
             self._sharp_task = None;
             return;
         }
+        let svg_renderer = cx.svg_renderer();
         self._sharp_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SHARP_DELAY).await;
-            let task = cx
-                .background_executor()
-                .spawn(async move { draw_view(&drawn, view) });
-            let Some(png) = task.await else {
+            let task = cx.background_executor().spawn(async move {
+                let png = draw_view(&drawn, view)?;
+                Image::from_bytes(ImageFormat::Png, png)
+                    .to_image_data(svg_renderer)
+                    .ok()
+            });
+            let Some(image) = task.await else {
                 return;
             };
             _ = this.update(cx, |this, cx| {
-                this.sharp = Some(Sharp {
-                    view,
-                    image: Arc::new(Image::from_bytes(ImageFormat::Png, png)),
-                });
+                if let Some(old) = this.sharp.replace(Sharp { view, image }) {
+                    cx.drop_image(old.image, None);
+                }
                 cx.notify();
             });
         }));
