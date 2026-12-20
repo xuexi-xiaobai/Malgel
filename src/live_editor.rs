@@ -111,6 +111,13 @@ pub enum LiveEditorEvent {
         change: TableChange,
         focus: (usize, usize),
     },
+    /// Replace an active cross-item list selection in `DocumentView` (including
+    /// plain typing and IME composition starts).
+    ReplaceListSelection {
+        text: String,
+        mark: bool,
+        mark_selected: Option<Range<usize>>,
+    },
 }
 
 /// The padding of a table cell, as GPUI Kit draws it.
@@ -164,9 +171,9 @@ pub struct LiveEditor {
     /// expanded formula being edited.
     math_cache: Option<crate::preview_ext::MathCache>,
     /// The other paragraphs of the list or quote being edited, drawn the
-    /// same way, by where they start in the document: where they were laid
-    /// out and how they map, for clicks on them.
-    companions: HashMap<usize, (LeafGeometry, Display)>,
+    /// same way, by where they start in the document: `(end, geometry, display)`
+    /// for clicks and cross-item selection mapping.
+    companions: HashMap<usize, (usize, LeafGeometry, Display)>,
     /// Sibling paragraphs or display-math blocks holding objects (inline math,
     /// images, HTML), kept rendered by preview plugins: `(end, bounds)` keyed
     /// by document start offset so clicks still land on them.
@@ -174,6 +181,10 @@ pub struct LiveEditor {
     /// Drawn as the preview draws it, marks and caret hidden: opened to
     /// learn where a click on it landed.
     concealed: bool,
+    /// Active cross-item list selection range (full-document UTF-8 bytes),
+    /// owned by `DocumentView` so the editor highlights its overlap and routes
+    /// typing/IME replacements to the whole document.
+    list_selection: Option<Range<usize>>,
     /// The table cells selected by dragging: where the drag began and where
     /// it is, by row and column.
     cell_anchor: Option<(usize, usize)>,
@@ -220,6 +231,7 @@ impl LiveEditor {
             companions: HashMap::new(),
             object_companions: HashMap::new(),
             concealed: false,
+            list_selection: None,
             cell_anchor: None,
             cell_head: None,
             control_press: false,
@@ -250,6 +262,146 @@ impl LiveEditor {
 
     pub fn end_selecting(&mut self) {
         self.selecting = false;
+    }
+
+    pub fn is_selecting(&self) -> bool {
+        self.selecting
+    }
+
+    pub fn anchor_offset(&self) -> usize {
+        self.origin
+            + if self.reversed {
+                self.selection.end
+            } else {
+                self.selection.start
+            }
+    }
+
+    pub fn object_bounds(&self, start: usize) -> Option<Bounds<Pixels>> {
+        self.object_companions
+            .get(&start)
+            .map(|(_, bounds)| *bounds)
+    }
+
+    pub fn set_list_selection(&mut self, range: Option<Range<usize>>, cx: &mut Context<Self>) {
+        if self.list_selection == range {
+            return;
+        }
+        self.list_selection = range;
+        if self.list_selection.is_some() {
+            self.stop_blink(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn is_marked(&self) -> bool {
+        self.marked.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn is_concealed(&self) -> bool {
+        self.concealed
+    }
+
+    /// Shift stored companion offsets at or after `from` by `delta` when the
+    /// active item grows/shrinks in place, keeping hit-testing aligned before
+    /// the next preview reparse.
+    pub fn shift_companions(&mut self, from: usize, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let shift = |offset: usize| -> Option<usize> {
+            if offset >= from {
+                offset.checked_add_signed(delta)
+            } else {
+                Some(offset)
+            }
+        };
+        let old_companions = std::mem::take(&mut self.companions);
+        for (start, (end, geometry, display)) in old_companions {
+            if start < from && end > from {
+                continue;
+            }
+            if let (Some(ns), Some(ne)) = (shift(start), shift(end)) {
+                self.companions.insert(ns, (ne, geometry, display));
+            }
+        }
+        let old_objects = std::mem::take(&mut self.object_companions);
+        for (start, (end, bounds)) in old_objects {
+            if start < from && end > from {
+                continue;
+            }
+            if let (Some(ns), Some(ne)) = (shift(start), shift(end)) {
+                self.object_companions.insert(ns, (ne, bounds));
+            }
+        }
+    }
+
+    pub fn set_marked_range(
+        &mut self,
+        marked: Range<usize>,
+        selected: Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.text.len();
+        let ms = self.floor(marked.start.min(len));
+        let me = self.floor(marked.end.min(len));
+        let ss = self.floor(selected.start.min(len));
+        let se = self.floor(selected.end.min(len));
+        self.marked = Some(ms..me);
+        self.selection = ss..se;
+        self.reversed = false;
+        self.show_caret(cx);
+    }
+
+    /// Caret X relative to the left edge of the leaf holding `offset` (active
+    /// item or a drawn companion paragraph).
+    pub fn offset_x(&self, offset: usize) -> Option<Pixels> {
+        let end = self.origin + self.text.len();
+        if self.origin <= offset && offset <= end {
+            let (geometry, display) = self.drawn.as_ref()?;
+            let local = self.floor(offset - self.origin);
+            let pos = geometry.position_for_index(display.to_display(local));
+            return Some(pos.x - geometry.bounds().left());
+        }
+        for (&start, &(comp_end, ref geometry, ref display)) in &self.companions {
+            if start <= offset && offset <= comp_end {
+                let pos = geometry.position_for_index(display.to_display(offset - start));
+                return Some(pos.x - geometry.bounds().left());
+            }
+        }
+        None
+    }
+
+    /// Source offset nearest `x` (relative to leaf left) on the first or last
+    /// row of the drawn companion or active item covering `start..end`.
+    pub fn offset_at_x_in_range(
+        &self,
+        start: usize,
+        end: usize,
+        x: Pixels,
+        last_row: bool,
+    ) -> Option<usize> {
+        let pick = |geometry: &LeafGeometry, display: &Display, base: usize| {
+            let bounds = geometry.bounds();
+            let lh = geometry.line_height();
+            let y = if last_row {
+                bounds.bottom() - lh * 0.5
+            } else {
+                bounds.top() + lh * 0.5
+            };
+            let ix = geometry.index_for_position(point(bounds.left() + x, y));
+            base + display.to_source(ix.min(display.text.len()))
+        };
+        if start == self.origin
+            && let Some((geometry, display)) = &self.drawn
+        {
+            return Some(pick(geometry, display, self.origin).clamp(start, end));
+        }
+        if let Some((_, geometry, display)) = self.companions.get(&start) {
+            return Some(pick(geometry, display, start).clamp(start, end));
+        }
+        None
     }
 
     pub fn generation(&self) -> u64 {
@@ -312,6 +464,7 @@ impl LiveEditor {
         self.drawn = None;
         self.bounds = None;
         self.concealed = false;
+        self.list_selection = None;
         self.blink = None;
         self.caret_on = false;
         cx.notify();
@@ -392,6 +545,19 @@ impl LiveEditor {
         cx.notify();
     }
 
+    /// Leave concealed hit-probe mode so the caret and inline marks show again.
+    pub fn reveal(&mut self, cx: &mut Context<Self>) {
+        if !self.concealed {
+            return;
+        }
+        self.concealed = false;
+        if self.list_selection.is_none() {
+            self.caret_on = true;
+            self.start_blink(cx);
+        }
+        cx.notify();
+    }
+
     /// What was drawn at `point`: an exact offset in the text edited, a table
     /// cell, or a plain companion paragraph, or the range of an object-holding
     /// sibling block (inline math, images, HTML), whichever is nearest.
@@ -436,7 +602,7 @@ impl LiveEditor {
                 }
             }
         }
-        for (start, (geometry, display)) in &self.companions {
+        for (start, (_, geometry, display)) in &self.companions {
             candidates.push(Candidate::Leaf(geometry, display, *start));
         }
         for (start, (end, bounds)) in &self.object_companions {
@@ -463,13 +629,14 @@ impl LiveEditor {
         &mut self,
         generation: u64,
         start: usize,
+        end: usize,
         geometry: LeafGeometry,
         display: Display,
     ) {
         if generation != self.generation {
             return;
         }
-        self.companions.insert(start, (geometry, display));
+        self.companions.insert(start, (end, geometry, display));
     }
 
     /// Where an object-holding sibling paragraph or display-math block was
@@ -707,6 +874,14 @@ impl LiveEditor {
     // Editing
 
     fn replace(&mut self, range: Range<usize>, new: &str, cx: &mut Context<Self>) {
+        if self.list_selection.is_some() {
+            cx.emit(LiveEditorEvent::ReplaceListSelection {
+                text: new.to_string(),
+                mark: false,
+                mark_selected: None,
+            });
+            return;
+        }
         let range = self.floor(range.start.min(self.text.len()))
             ..self.floor(range.end.min(self.text.len()));
         self.text.replace_range(range.clone(), new);
@@ -1108,6 +1283,7 @@ impl LiveEditor {
             cx.stop_propagation();
             return;
         }
+        self.concealed = false;
         self.focus(window, cx);
         self.goal_x = None;
         match event.click_count {
@@ -1606,14 +1782,32 @@ impl Render for LiveEditor {
             }
         };
         let element = render_after(&block, before, &render, window, cx);
-        let selection =
-            display.to_display(self.selection.start)..display.to_display(self.selection.end);
         let mut decorations = HashMap::new();
-        if !selection.is_empty() && !self.concealed {
-            decorations.insert(ACTIVE_LEAF, vec![(selection, selection_color)]);
+        if let Some(list_sel) = &self.list_selection {
+            let end = self.origin + self.text.len();
+            let lo = list_sel.start.max(self.origin);
+            let hi = list_sel.end.min(end);
+            if lo < hi {
+                let local_lo = self.floor(lo - self.origin);
+                let local_hi = self.floor(hi - self.origin);
+                let disp_lo = display.to_display(local_lo);
+                let disp_hi = display.to_display(local_hi);
+                if disp_lo < disp_hi {
+                    decorations.insert(ACTIVE_LEAF, vec![(disp_lo..disp_hi, selection_color)]);
+                }
+            }
+        } else {
+            let selection =
+                display.to_display(self.selection.start)..display.to_display(self.selection.end);
+            if !selection.is_empty() && !self.concealed {
+                decorations.insert(ACTIVE_LEAF, vec![(selection, selection_color)]);
+            }
         }
-        let caret = (focused && self.caret_on && !self.has_cell_selection())
-            .then(|| (display.to_display(self.cursor()), caret_color));
+        let caret = (focused
+            && self.caret_on
+            && !self.has_cell_selection()
+            && self.list_selection.is_none())
+        .then(|| (display.to_display(self.cursor()), caret_color));
         let table = matches!(self.frame, Frame::Table(_));
         let probe = Probe {
             child: Some(element),
@@ -1864,6 +2058,7 @@ impl Element for BoundsProbe {
 /// Lays out `child` and hands where its text leaves went to `drawn`.
 pub struct LeafProbe {
     child: Option<AnyElement>,
+    decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>>,
     #[allow(clippy::type_complexity)]
     drawn: Option<Box<dyn FnOnce(HashMap<u64, LeafGeometry>, &mut App)>>,
 }
@@ -1875,8 +2070,17 @@ impl LeafProbe {
     ) -> Self {
         Self {
             child: Some(child),
+            decorations: HashMap::new(),
             drawn: Some(Box::new(drawn)),
         }
+    }
+
+    pub fn with_decorations(
+        mut self,
+        decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>>,
+    ) -> Self {
+        self.decorations = decorations;
+        self
     }
 }
 
@@ -1920,7 +2124,8 @@ impl Element for LeafProbe {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (_, leaves) = collect_leaf_geometry(HashMap::new(), || child.prepaint(window, cx));
+        let decorations = std::mem::take(&mut self.decorations);
+        let (_, leaves) = collect_leaf_geometry(decorations, || child.prepaint(window, cx));
         if let Some(drawn) = self.drawn.take() {
             drawn(leaves, cx);
         }
@@ -2102,6 +2307,14 @@ impl EntityInputHandler for LiveEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.list_selection.is_some() {
+            cx.emit(LiveEditorEvent::ReplaceListSelection {
+                text: text.to_string(),
+                mark: false,
+                mark_selected: None,
+            });
+            return;
+        }
         let range = range
             .map(|range| self.range_from_utf16(&range))
             .or(self.marked.clone())
@@ -2117,6 +2330,18 @@ impl EntityInputHandler for LiveEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.list_selection.is_some() {
+            let mark_selected = new_selected_range.map(|selected| {
+                let byte = |units: usize| utf16_to_byte(new_text, units);
+                byte(selected.start)..byte(selected.end)
+            });
+            cx.emit(LiveEditorEvent::ReplaceListSelection {
+                text: new_text.to_string(),
+                mark: true,
+                mark_selected,
+            });
+            return;
+        }
         let range = range
             .map(|range| self.range_from_utf16(&range))
             .or(self.marked.clone())

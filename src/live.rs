@@ -18,14 +18,19 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, App, Entity, EntityId, Global, IntoElement, ParentElement as _, Pixels,
+    AnyElement, App, Entity, EntityId, Global, Hsla, IntoElement, ParentElement as _, Pixels,
     SharedString, Styled as _, WeakEntity, Window,
     base::{TextViewState, text::editor_host::parse_markdown},
-    component::text::{
-        MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast::Node,
+    component::{
+        ActiveTheme as _,
+        text::{
+            MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin,
+            markdown_ast::Node,
+        },
     },
     div, px,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     analysis::preview_parse_options,
@@ -60,16 +65,240 @@ pub fn blocks(source: &str) -> Vec<Range<usize>> {
     blocks_in(&root, source)
 }
 
+fn lists_in(root: &Node, source: &str) -> Vec<Range<usize>> {
+    let Node::Root(root) = root else {
+        return Vec::new();
+    };
+    root.children
+        .iter()
+        .filter(|node| matches!(node, Node::List(_)))
+        .filter_map(|node| {
+            let position = node.position()?;
+            let text = &source[position.start.offset..position.end.offset];
+            let end = position.start.offset + text.trim_end_matches(['\n', '\r']).len();
+            Some(position.start.offset..end)
+        })
+        .collect()
+}
+
 /// Top-level blocks and editable parts of `source`, computed from a single
 /// markdown parse.
+#[cfg(test)]
 pub fn blocks_and_editables(source: &str) -> (Vec<Range<usize>>, Vec<Editable>) {
+    let (blocks, _, editables) = blocks_lists_and_editables(source);
+    (blocks, editables)
+}
+
+/// Top-level blocks, top-level list ranges, and editable parts of `source`,
+/// computed from a single markdown parse.
+pub fn blocks_lists_and_editables(
+    source: &str,
+) -> (Vec<Range<usize>>, Vec<Range<usize>>, Vec<Editable>) {
     let Ok(root) = markdown::to_mdast(source, &preview_parse_options()) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
     let blocks = blocks_in(&root, source);
+    let lists = lists_in(&root, source);
     let mut editables = Vec::new();
     collect(&root, source, &mut editables);
-    (blocks, editables)
+    (blocks, lists, editables)
+}
+
+/// Return the top-level list block containing `offset`, if any.
+pub fn list_block_for(lists: &[Range<usize>], offset: usize) -> Option<Range<usize>> {
+    lists
+        .iter()
+        .find(|range| range.start <= offset && offset <= range.end)
+        .cloned()
+}
+
+fn is_object_editable(source: &str, editable: &Editable) -> bool {
+    let Some(slice) = source.get(editable.range.clone()) else {
+        return false;
+    };
+    match editable.target {
+        Target::Paragraph => {
+            crate::live_inline::analyze(slice, Mode::Prose).objects
+                || crate::preview_ext::display_math_source(slice).is_some()
+        }
+        Target::Raw { code: true } => crate::preview_ext::display_math_source(slice).is_some(),
+        _ => false,
+    }
+}
+
+/// Clamp `head` so a cross-item list selection never crosses a table inside
+/// `block`. Shared by both mouse drag and Shift+Arrow navigation.
+pub fn clamp_list_selection_head(
+    source: &str,
+    block: &Range<usize>,
+    editables: &[Editable],
+    anchor: usize,
+    head: usize,
+) -> usize {
+    let start = floor_boundary(source, block.start);
+    let end = floor_boundary(source, block.end);
+    let anchor = floor_boundary(source, anchor.clamp(start, end));
+    let mut head = floor_boundary(source, head.clamp(start, end));
+    if head == anchor {
+        return head;
+    }
+    if head > anchor {
+        let mut barrier: Option<usize> = None;
+        for editable in editables {
+            if let Target::Cell { table, .. } = &editable.target
+                && table.start >= start
+                && table.end <= end
+                && table.start >= anchor
+                && table.start < head
+            {
+                barrier = Some(barrier.map_or(table.start, |b| b.min(table.start)));
+            }
+        }
+        if let Some(table_start) = barrier {
+            head = editables
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.range.start >= start
+                        && e.range.end <= table_start
+                        && !matches!(e.target, Target::Cell { .. })
+                })
+                .map_or(table_start, |e| e.range.end.max(anchor));
+        }
+    } else {
+        let mut barrier: Option<usize> = None;
+        for editable in editables {
+            if let Target::Cell { table, .. } = &editable.target
+                && table.start >= start
+                && table.end <= end
+                && table.end <= anchor
+                && table.end > head
+            {
+                barrier = Some(barrier.map_or(table.end, |b| b.max(table.end)));
+            }
+        }
+        if let Some(table_end) = barrier {
+            head = editables
+                .iter()
+                .find(|e| {
+                    e.range.start >= table_end
+                        && e.range.end <= end
+                        && !matches!(e.target, Target::Cell { .. })
+                })
+                .map_or(table_end, |e| e.range.start.min(anchor));
+        }
+    }
+    floor_boundary(source, head.clamp(start, end))
+}
+
+fn next_grapheme_end(text: &str, offset: usize) -> usize {
+    let offset = floor_boundary(text, offset);
+    text[offset..]
+        .graphemes(true)
+        .next()
+        .map_or(offset, |g| offset + g.len())
+}
+
+fn prev_grapheme_start(text: &str, offset: usize) -> usize {
+    let offset = floor_boundary(text, offset);
+    text[..offset]
+        .graphemes(true)
+        .next_back()
+        .map_or(offset, |g| offset - g.len())
+}
+
+/// Step `offset` one grapheme cluster left/right within `block`, jumping
+/// directly between adjacent editable items so Shift+Left/Right doesn't stall
+/// on list markers, treating object segments atomically, and stopping at tables.
+pub fn step_in_list(
+    source: &str,
+    block: &Range<usize>,
+    editables: &[Editable],
+    offset: usize,
+    forward: bool,
+) -> usize {
+    let start = floor_boundary(source, block.start);
+    let end = floor_boundary(source, block.end);
+    let offset = floor_boundary(source, offset.clamp(start, end));
+    let in_block = editables
+        .iter()
+        .filter(|editable| start <= editable.range.start && editable.range.end <= end);
+    if forward {
+        if let Some(current) = editables.iter().find(|editable| {
+            start <= editable.range.start
+                && editable.range.end <= end
+                && editable.range.start <= offset
+                && offset < editable.range.end
+        }) {
+            if matches!(current.target, Target::Cell { .. }) {
+                return offset;
+            }
+            if is_object_editable(source, current) {
+                return current.range.end.min(end);
+            }
+            return next_grapheme_end(source, offset)
+                .min(current.range.end)
+                .min(end);
+        }
+        if let Some(next_item) = in_block
+            .filter(|editable| editable.range.start > offset)
+            .next()
+        {
+            if matches!(next_item.target, Target::Cell { .. }) {
+                return offset;
+            }
+            if is_object_editable(source, next_item) {
+                return next_item.range.end.min(end);
+            }
+            return next_item.range.start;
+        }
+        offset
+    } else {
+        if let Some(current) = editables.iter().find(|editable| {
+            start <= editable.range.start
+                && editable.range.end <= end
+                && editable.range.start < offset
+                && offset <= editable.range.end
+        }) {
+            if matches!(current.target, Target::Cell { .. }) {
+                return offset;
+            }
+            if is_object_editable(source, current) {
+                return current.range.start.max(start);
+            }
+            return prev_grapheme_start(source, offset)
+                .max(current.range.start)
+                .max(start);
+        }
+        if let Some(prev_item) = in_block.rev().find(|editable| editable.range.end < offset) {
+            if matches!(prev_item.target, Target::Cell { .. }) {
+                return offset;
+            }
+            if is_object_editable(source, prev_item) {
+                return prev_item.range.start.max(start);
+            }
+            return prev_item.range.end;
+        }
+        offset
+    }
+}
+
+/// Neighbor editable strictly inside the same top-level list `block` (stopping
+/// at tables).
+pub fn neighbor_in_list(
+    editables: &[Editable],
+    block: &Range<usize>,
+    current: &Editable,
+    direction: Direction,
+) -> Option<Editable> {
+    if matches!(current.target, Target::Cell { .. }) {
+        return None;
+    }
+    let next = neighbor_in(editables, current, direction)?;
+    if matches!(next.target, Target::Cell { .. }) {
+        return None;
+    }
+    (block.start <= next.range.start && next.range.end <= block.end).then_some(next)
 }
 
 /// Which of the top-level blocks `old` (of `old_source`) an edit replaced,
@@ -605,6 +834,9 @@ pub struct LiveState {
     /// Bumped each time a target opens so stale probes still on screen
     /// before a reparse finishes cannot overwrite the new target's click map.
     generation: AtomicU64,
+    /// Cross-item selection range (source UTF-8 bytes) inside the active list,
+    /// read at render time so drag/Shift+Arrow updates never reparse markdown.
+    list_selection: Mutex<Option<Range<usize>>>,
 }
 
 impl LiveState {
@@ -622,6 +854,17 @@ impl LiveState {
 
     pub fn get(&self) -> Option<Editable> {
         self.editable.lock().expect("live state poisoned").clone()
+    }
+
+    pub fn set_list_selection(&self, selection: Option<Range<usize>>) {
+        *self.list_selection.lock().expect("live state poisoned") = selection;
+    }
+
+    pub fn list_selection(&self) -> Option<Range<usize>> {
+        self.list_selection
+            .lock()
+            .expect("live state poisoned")
+            .clone()
     }
 
     pub fn bump_generation(&self) -> u64 {
@@ -920,11 +1163,27 @@ impl MarkdownPlugin for LiveBlockPlugin {
                 let analysis = crate::live_inline::analyze(source, Mode::Prose);
                 let display = crate::live_inline::Display::new(source, &analysis, None);
                 let key = COMPANION_LEAF + *start as u64;
-                let highlight = gpui_kit::component::ActiveTheme::theme(cx)
-                    .warning
-                    .opacity(0.3);
+                let theme = cx.theme();
+                let highlight = theme.warning.opacity(0.3);
+                let selection_color = theme.selection;
                 let colors = crate::live_editor::math_colors(cx);
                 let paragraph = crate::live_editor::paragraph(&display, key, highlight, colors);
+                let source_len = source.len();
+                let mut decorations: HashMap<u64, Vec<(Range<usize>, Hsla)>> = HashMap::new();
+                if let Some(sel) = self.state.list_selection() {
+                    let end = *start + source_len;
+                    let lo = sel.start.max(*start);
+                    let hi = sel.end.min(end);
+                    if lo < hi {
+                        let local_lo = floor_boundary(source, lo - *start);
+                        let local_hi = floor_boundary(source, hi - *start);
+                        let disp_lo = display.to_display(local_lo);
+                        let disp_hi = display.to_display(local_hi);
+                        if disp_lo < disp_hi {
+                            decorations.insert(key, vec![(disp_lo..disp_hi, selection_color)]);
+                        }
+                    }
+                }
                 let nested = self.nested.upgrade().and_then(|lock| lock.get().cloned());
                 let render = crate::live_editor::render_context_with(window, cx, nested.as_ref());
                 let block = gpui_kit::base::text::editor_host::BlockNode::Paragraph(paragraph);
@@ -934,16 +1193,22 @@ impl MarkdownPlugin for LiveBlockPlugin {
                 let editor = editor.downgrade();
                 div()
                     .w_full()
-                    .child(crate::live_editor::LeafProbe::new(
-                        element,
-                        move |mut leaves, cx| {
+                    .child(
+                        crate::live_editor::LeafProbe::new(element, move |mut leaves, cx| {
                             if let Some(geometry) = leaves.remove(&key) {
                                 _ = editor.update(cx, |editor, _| {
-                                    editor.companion_drawn(generation, start, geometry, display)
+                                    editor.companion_drawn(
+                                        generation,
+                                        start,
+                                        start + source_len,
+                                        geometry,
+                                        display,
+                                    )
                                 });
                             }
-                        },
-                    ))
+                        })
+                        .with_decorations(decorations),
+                    )
                     .into_any_element()
             }
             Part::ObjectCompanion {
@@ -956,8 +1221,16 @@ impl MarkdownPlugin for LiveBlockPlugin {
                 else {
                     return div().into_any_element();
                 };
-                let content = div()
-                    .w_full()
+                let selected = self
+                    .state
+                    .list_selection()
+                    .is_some_and(|sel| sel.start < *end && *start < sel.end);
+                let selection_bg = selected.then(|| cx.theme().selection);
+                let mut wrapper = div().w_full().rounded(px(2.));
+                if let Some(bg) = selection_bg {
+                    wrapper = wrapper.bg(bg);
+                }
+                let content = wrapper
                     .child(
                         nested_view(
                             ("live-object", *start),
@@ -1369,9 +1642,117 @@ mod tests {
 
     #[test]
     fn blocks_and_editables_matches_separate_calls() {
-        let (combined_blocks, combined_editables) = blocks_and_editables(DOC);
+        let (combined_blocks, combined_lists, combined_editables) = blocks_lists_and_editables(DOC);
         assert_eq!(combined_blocks, blocks(DOC));
         assert_eq!(combined_editables, editables(DOC));
+        assert!(combined_lists.iter().all(|list| {
+            DOC.get(list.clone())
+                .is_some_and(|s| s.starts_with(['-', '*', '1']))
+        }));
+    }
+
+    #[test]
+    fn steps_and_navigates_within_list_block() {
+        let source = "Intro\n\n1. 第一项 😀\n   - 子项\n2. 第二项\n\nAfter";
+        let (_, lists, editables) = blocks_lists_and_editables(source);
+        let list = list_block_for(&lists, source.find("第一项").unwrap()).unwrap();
+        assert_eq!(list_block_for(&lists, 0), None);
+        let first_end = source.find("第一项 😀").unwrap() + "第一项 😀".len();
+        let sub_start = source.find("子项").unwrap();
+        let sub_end = sub_start + "子项".len();
+        let second_start = source.find("第二项").unwrap();
+        assert_eq!(
+            step_in_list(source, &list, &editables, first_end, true),
+            sub_start
+        );
+        assert_eq!(
+            step_in_list(source, &list, &editables, sub_start, false),
+            first_end
+        );
+        let emoji = source.find('😀').unwrap();
+        assert_eq!(
+            step_in_list(source, &list, &editables, emoji, true),
+            emoji + '😀'.len_utf8()
+        );
+        let first_ed = editables.iter().find(|e| e.range.end == first_end).unwrap();
+        assert!(neighbor_in_list(&editables, &list, first_ed, Direction::Up).is_none());
+        let last_ed = editables
+            .iter()
+            .find(|e| e.range.start == second_start)
+            .unwrap();
+        assert!(neighbor_in_list(&editables, &list, last_ed, Direction::Down).is_none());
+        let sub_ed = editables
+            .iter()
+            .find(|e| e.range.start == sub_start)
+            .unwrap();
+        assert_eq!(
+            neighbor_in_list(&editables, &list, sub_ed, Direction::Down)
+                .unwrap()
+                .range
+                .start,
+            second_start
+        );
+        assert_eq!(
+            step_in_list(source, &list, &editables, sub_end, true),
+            second_start
+        );
+    }
+
+    #[test]
+    fn list_selection_stops_at_tables_keeps_graphemes_and_atoms_whole() {
+        // Multi-codepoint ZWJ family emoji stays intact.
+        let emoji_src = "- a 👨‍👩‍👧‍👦 b\n- c";
+        let (_, lists, editables) = blocks_lists_and_editables(emoji_src);
+        let list = &lists[0];
+        let fam = emoji_src.find("👨‍👩‍👧‍👦").unwrap();
+        let fam_end = fam + "👨‍👩‍👧‍👦".len();
+        assert_eq!(
+            step_in_list(emoji_src, list, &editables, fam, true),
+            fam_end
+        );
+        assert_eq!(
+            step_in_list(emoji_src, list, &editables, fam_end, false),
+            fam
+        );
+
+        // Table inside a list is a hard barrier for both keyboard and mouse.
+        let table_src = "- before\n\n  | A | B |\n  |---|---|\n  | 1 | 2 |\n\n- after";
+        let (_, lists, editables) = blocks_lists_and_editables(table_src);
+        let list = &lists[0];
+        let before_end = table_src.find("before").unwrap() + "before".len();
+        let after_start = table_src.find("after").unwrap();
+        assert_eq!(
+            step_in_list(table_src, list, &editables, before_end, true),
+            before_end
+        );
+        assert_eq!(
+            step_in_list(table_src, list, &editables, after_start, false),
+            after_start
+        );
+        assert_eq!(
+            clamp_list_selection_head(table_src, list, &editables, before_end, after_start),
+            before_end
+        );
+        assert_eq!(
+            clamp_list_selection_head(table_src, list, &editables, after_start, before_end),
+            after_start
+        );
+
+        // Object segment (math formula) is stepped atomically.
+        let math_src = "- plain\n- value $x^2$\n- end";
+        let (_, lists, editables) = blocks_lists_and_editables(math_src);
+        let list = &lists[0];
+        let plain_end = math_src.find("plain").unwrap() + "plain".len();
+        let math_start = math_src.find("value $x^2$").unwrap();
+        let math_end = math_start + "value $x^2$".len();
+        assert_eq!(
+            step_in_list(math_src, list, &editables, plain_end, true),
+            math_end
+        );
+        assert_eq!(
+            step_in_list(math_src, list, &editables, math_end, false),
+            math_start
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@ use gpui_kit::{
     Styled as _, Subscription, Task, Window,
     base::{
         GlobalState, TextView, TextViewState,
+        actions::{SelectDown, SelectLeft, SelectRight, SelectUp},
         input::{Diagnostic, DiagnosticSeverity},
     },
     canvas,
@@ -25,8 +26,11 @@ use gpui_kit::{
         clipboard::Clipboard,
         input::{
             Backspace, Copy, Cut, Delete, Editor, EditorState, Enter, IndentInline, InputEvent,
-            MoveDown, MoveLeft, MoveRight, MoveToEnd, MoveToStart, MoveUp, OutdentInline, Paste,
-            Redo, SelectAll, TabSize, TextDecoration, TextDecorationCollection, Undo,
+            MoveDown, MoveEnd, MoveHome, MoveLeft, MoveRight, MoveToEnd, MoveToEndOfLine,
+            MoveToNextWord, MoveToPreviousWord, MoveToStart, MoveToStartOfLine, MoveUp,
+            OutdentInline, Paste, Redo, SelectAll, SelectToEnd, SelectToEndOfLine,
+            SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStart, SelectToStartOfLine,
+            TabSize, TextDecoration, TextDecorationCollection, Undo,
         },
         native_menu::NativeMenu,
         resizable::{h_resizable, resizable_panel},
@@ -44,7 +48,7 @@ use crate::{
     format::{self, Edit},
     images, live,
     live_editor::{Hit, LiveEditor, LiveEditorEvent, Placement},
-    preview_ext,
+    live_inline, preview_ext,
     session::{self, DiskStamp, Recovery},
     settings::{
         DEFAULT_COLUMN_WIDTH_REMS, Layout, MIN_COLUMN_WIDTH_REMS, SyntaxColors,
@@ -186,13 +190,59 @@ impl LiveUndoStep {
         }
         false
     }
+
+    /// Fold an IME preedit update or commit into an active undo transaction so
+    /// sequences like `n -> ni -> 你` undo in a single step.
+    fn try_coalesce_ime(&mut self, next: &LiveUndoStep) -> bool {
+        let prev_end = self.range.start + self.inserted.len();
+        if next.range.start < self.range.start || next.range.end > prev_end {
+            return false;
+        }
+        let local_start = next.range.start - self.range.start;
+        let local_end = next.range.end - self.range.start;
+        if self.inserted.get(local_start..local_end) != Some(next.removed.as_str()) {
+            return false;
+        }
+        self.inserted
+            .replace_range(local_start..local_end, &next.inserted);
+        self.caret_after = next.caret_after;
+        true
+    }
 }
 
-/// Cached Live Preview block and editable index for a document snapshot.
+/// Cached Live Preview block, list, and editable index for a document snapshot.
 struct LiveIndex {
     source: SharedString,
     blocks: Arc<[Range<usize>]>,
+    lists: Arc<[Range<usize>]>,
     editables: Arc<[live::Editable]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveListSelection {
+    block: Range<usize>,
+    anchor: usize,
+    head: usize,
+    goal_x: Option<Pixels>,
+}
+
+impl LiveListSelection {
+    fn range(&self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingListDrag {
+    block: Range<usize>,
+    generation: u64,
+    press: Point<Pixels>,
+    current: Point<Pixels>,
+    released: bool,
 }
 
 impl LiveIndex {
@@ -250,6 +300,17 @@ pub struct DocumentView {
     live_typing: Option<(Instant, usize)>,
     /// Where the last left button press in Live Preview landed.
     live_press: Option<Point<Pixels>>,
+    /// Top-level list block containing the current left-button press, if any.
+    live_press_list_block: Option<Range<usize>>,
+    /// Active cross-item editable selection inside a single top-level list.
+    live_list_selection: Option<LiveListSelection>,
+    /// True while dragging to extend `live_list_selection`.
+    live_list_dragging: bool,
+    /// Deferred drag that began on a rendered (not-yet-focused) list block.
+    pending_list_drag: Option<PendingListDrag>,
+    /// True while an IME composition started from a cross-item replacement is
+    /// still open so all preedit updates fold into one undo step.
+    live_ime_undo_open: bool,
 
     path: Option<PathBuf>,
     line_ending: LineEnding,
@@ -384,6 +445,14 @@ impl DocumentView {
                     let (change, focus) = (change.clone(), *focus);
                     this.live_table_change(change, focus, window, cx);
                 }
+                LiveEditorEvent::ReplaceListSelection {
+                    text,
+                    mark,
+                    mark_selected,
+                } => {
+                    let (text, mark, mark_selected) = (text.clone(), *mark, mark_selected.clone());
+                    this.live_replace_list_selection(text, mark, mark_selected, window, cx);
+                }
             },
         ));
 
@@ -410,6 +479,11 @@ impl DocumentView {
             live_index: None,
             live_typing: None,
             live_press: None,
+            live_press_list_block: None,
+            live_list_selection: None,
+            live_list_dragging: false,
+            pending_list_drag: None,
+            live_ime_undo_open: false,
             preview,
             path: None,
             line_ending: LineEnding::Lf,
@@ -1121,15 +1195,611 @@ impl DocumentView {
         {
             return (cached.blocks.clone(), cached.editables.clone());
         }
-        let (blocks, editables) = live::blocks_and_editables(source);
+        let (blocks, lists, editables) = live::blocks_lists_and_editables(source);
         let blocks: Arc<[Range<usize>]> = Arc::from(blocks);
+        let lists: Arc<[Range<usize>]> = Arc::from(lists);
         let editables: Arc<[live::Editable]> = Arc::from(editables);
         self.live_index = Some(LiveIndex {
             source: source.clone(),
             blocks: blocks.clone(),
+            lists,
             editables: editables.clone(),
         });
         (blocks, editables)
+    }
+
+    fn live_lists_for(&mut self, source: &SharedString) -> Arc<[Range<usize>]> {
+        if let Some(cached) = &self.live_index
+            && cached.matches(source)
+        {
+            return cached.lists.clone();
+        }
+        let _ = self.live_index_for(source);
+        self.live_index
+            .as_ref()
+            .expect("populated above")
+            .lists
+            .clone()
+    }
+
+    fn set_live_list_selection(
+        &mut self,
+        selection: Option<LiveListSelection>,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep an empty `anchor == head` selection while actively dragging so
+        // dragging back across the anchor and onward in the opposite direction
+        // never stalls; only the visible highlight and edit range are filtered.
+        let stored = selection.filter(|sel| self.live_list_dragging || !sel.is_empty());
+        if self.live_list_selection == stored {
+            return;
+        }
+        let range = stored
+            .as_ref()
+            .filter(|sel| !sel.is_empty())
+            .map(LiveListSelection::range);
+        self.live_list_selection = stored;
+        self.live_state.set_list_selection(range.clone());
+        self.live_editor
+            .update(cx, |editor, cx| editor.set_list_selection(range, cx));
+        self.preview.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn live_list_range(&self) -> Option<Range<usize>> {
+        self.live_list_selection
+            .as_ref()
+            .filter(|sel| !sel.is_empty())
+            .map(LiveListSelection::range)
+    }
+
+    fn live_list_block_at_point(
+        &mut self,
+        point: Point<Pixels>,
+        source: &SharedString,
+        cx: &App,
+    ) -> Option<Range<usize>> {
+        let (blocks, _) = self.live_index_for(source);
+        let lists = self.live_lists_for(source);
+        if lists.is_empty() {
+            return None;
+        }
+        let list = self.preview.read(cx).list_state();
+        if list.item_count() != blocks.len() {
+            return None;
+        }
+        let ix = (0..blocks.len()).find(|&ix| {
+            list.bounds_for_item(ix).is_some_and(|row| {
+                row.top() <= point.y
+                    && point.y < row.bottom()
+                    && row.left() <= point.x
+                    && point.x < row.right()
+            })
+        })?;
+        let block = &blocks[ix];
+        lists
+            .iter()
+            .find(|range| range.start == block.start && range.end == block.end)
+            .cloned()
+    }
+
+    fn live_list_hit_offset(
+        &self,
+        point: Point<Pixels>,
+        block: &Range<usize>,
+        editables: &[live::Editable],
+        anchor_hint: Option<usize>,
+        source: &str,
+        cx: &App,
+    ) -> Option<usize> {
+        let editor = self.live_editor.read(cx);
+        let hit = editor.locate_hit(point)?;
+        let raw = match hit {
+            Hit::Offset(offset) => offset,
+            Hit::Object { start, end } => match editor.object_bounds(start) {
+                Some(bounds) => {
+                    // Avoid turning a tiny jitter inside a single object block
+                    // into a full-block selection; expand atomically once the
+                    // selection enters from outside or crosses its edge.
+                    if let Some(anchor) = anchor_hint {
+                        if start <= anchor && anchor <= end && bounds.contains(&point) {
+                            anchor
+                        } else if anchor > start && point.y < bounds.bottom() {
+                            start
+                        } else if anchor < end && point.y >= bounds.top() {
+                            end
+                        } else if point.y < bounds.center().y {
+                            start
+                        } else {
+                            end
+                        }
+                    } else if point.y < bounds.center().y {
+                        start
+                    } else {
+                        end
+                    }
+                }
+                None => start,
+            },
+        };
+        let clamped = floor_char_boundary(source, raw.clamp(block.start, block.end));
+        Some(match anchor_hint {
+            Some(anchor) => {
+                live::clamp_list_selection_head(source, block, editables, anchor, clamped)
+            }
+            None => clamped,
+        })
+    }
+
+    fn live_source_snapshot(&self, cx: &App) -> SharedString {
+        if !self.source.is_empty() {
+            self.source.clone()
+        } else {
+            self.editor.read(cx).value()
+        }
+    }
+
+    fn finish_list_drag(&mut self, cx: &mut Context<Self>) {
+        self.live_press_list_block = None;
+        self.live_list_dragging = false;
+        self.live_press = None;
+        self.live_editor
+            .update(cx, |editor, _| editor.end_selecting());
+        if self
+            .live_list_selection
+            .as_ref()
+            .is_some_and(LiveListSelection::is_empty)
+        {
+            self.set_live_list_selection(None, cx);
+        }
+    }
+
+    fn cancel_pending_list_drag(&mut self, cx: &mut Context<Self>) {
+        if self.pending_list_drag.take().is_some() {
+            self.live_editor.update(cx, |editor, cx| editor.reveal(cx));
+        }
+    }
+
+    fn live_copy_list_selection(&self, cx: &mut Context<Self>) -> bool {
+        let Some(range) = self.live_list_range() else {
+            return false;
+        };
+        let source = self.editor.read(cx).value();
+        if let Some(text) = source.get(range) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        }
+        true
+    }
+
+    fn live_cut_list_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(range) = self.live_list_range() else {
+            return false;
+        };
+        let source = self.editor.read(cx).value();
+        if let Some(text) = source.get(range.clone()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        }
+        let caret = range.start;
+        self.set_live_list_selection(None, cx);
+        self.apply(
+            Edit {
+                range,
+                text: String::new(),
+                selection: caret..caret,
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
+    fn live_paste_list_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(range) = self.live_list_range() else {
+            return false;
+        };
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return true;
+        };
+        let text = text.replace("\r\n", "\n");
+        let caret = range.start + text.len();
+        self.set_live_list_selection(None, cx);
+        self.apply(
+            Edit {
+                range,
+                text,
+                selection: caret..caret,
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
+    fn live_delete_list_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(range) = self.live_list_range() else {
+            return false;
+        };
+        let caret = range.start;
+        self.set_live_list_selection(None, cx);
+        self.apply(
+            Edit {
+                range,
+                text: String::new(),
+                selection: caret..caret,
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
+    fn live_replace_list_selection(
+        &mut self,
+        text: String,
+        mark: bool,
+        mark_selected: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(range) = self.live_list_range() else {
+            return;
+        };
+        let start = range.start;
+        let caret = start + text.len();
+        self.set_live_list_selection(None, cx);
+        self.live_ime_undo_open = false;
+        self.apply(
+            Edit {
+                range,
+                text: text.clone(),
+                selection: caret..caret,
+            },
+            window,
+            cx,
+        );
+        if mark && !text.is_empty() {
+            let source = self.editor.read(cx).value();
+            if let Some(editable) = self.live_editable.as_ref()
+                && start >= editable.range.start
+                && caret <= editable.range.end
+                && source.get(start..caret) == Some(text.as_str())
+            {
+                let local_start = start - editable.range.start;
+                let local_mark = local_start..local_start + text.len();
+                let local_sel = mark_selected
+                    .map(|r| local_start + r.start..local_start + r.end)
+                    .unwrap_or(local_mark.end..local_mark.end);
+                self.live_ime_undo_open = true;
+                self.live_editor.update(cx, |editor, cx| {
+                    editor.set_marked_range(local_mark, local_sel, cx)
+                });
+            }
+        }
+    }
+
+    fn live_collapse_list_selection(
+        &mut self,
+        to_end: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(range) = self.live_list_range() else {
+            return false;
+        };
+        let caret = if to_end { range.end } else { range.start };
+        self.set_live_list_selection(None, cx);
+        self.live_open_at(caret, window, cx);
+        self.live_reveal(window, cx);
+        true
+    }
+
+    fn live_select_list_boundary(
+        &mut self,
+        to_end: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut sel) = self.live_list_selection.clone() else {
+            return false;
+        };
+        if sel.is_empty() {
+            return false;
+        }
+        let source = self.live_source_snapshot(cx);
+        let (_, editables) = self.live_index_for(&source);
+        let target = if to_end {
+            sel.block.end
+        } else {
+            sel.block.start
+        };
+        sel.head =
+            live::clamp_list_selection_head(&source, &sel.block, &editables, sel.anchor, target);
+        sel.goal_x = None;
+        if sel.is_empty() {
+            let caret = sel.head;
+            self.set_live_list_selection(None, cx);
+            self.live_open_at(caret, window, cx);
+        } else {
+            self.set_live_list_selection(Some(sel), cx);
+        }
+        true
+    }
+
+    fn live_select_list_word(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut sel) = self.live_list_selection.clone() else {
+            return false;
+        };
+        if sel.is_empty() {
+            return false;
+        }
+        let source = self.live_source_snapshot(cx);
+        let (blocks, editables) = self.live_index_for(&source);
+        let head_editable = live::editable_at_in(&source, &blocks, &editables, sel.head);
+        let next = if forward {
+            let local = sel.head.saturating_sub(head_editable.range.start);
+            let slice = source.get(head_editable.range.clone()).unwrap_or_default();
+            let word = head_editable.range.start + live_inline::next_word(slice, local);
+            if word == sel.head {
+                live::step_in_list(&source, &sel.block, &editables, sel.head, true)
+            } else {
+                word
+            }
+        } else {
+            let local = sel.head.saturating_sub(head_editable.range.start);
+            let slice = source.get(head_editable.range.clone()).unwrap_or_default();
+            let word = head_editable.range.start + live_inline::previous_word(slice, local);
+            if word == sel.head {
+                live::step_in_list(&source, &sel.block, &editables, sel.head, false)
+            } else {
+                word
+            }
+        };
+        sel.head =
+            live::clamp_list_selection_head(&source, &sel.block, &editables, sel.anchor, next);
+        sel.goal_x = None;
+        if sel.is_empty() {
+            let caret = sel.head;
+            self.set_live_list_selection(None, cx);
+            self.live_open_at(caret, window, cx);
+        } else {
+            self.set_live_list_selection(Some(sel), cx);
+        }
+        true
+    }
+
+    fn live_select_extend(
+        &mut self,
+        direction: live::Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.live_editor.focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let source = self.editor.read(cx).value();
+        let (blocks, editables) = self.live_index_for(&source);
+        let lists = self.live_lists_for(&source);
+
+        if let Some(mut sel) = self.live_list_selection.clone() {
+            let new_head = match direction {
+                live::Direction::Left => {
+                    sel.goal_x = None;
+                    live::step_in_list(&source, &sel.block, &editables, sel.head, false)
+                }
+                live::Direction::Right => {
+                    sel.goal_x = None;
+                    live::step_in_list(&source, &sel.block, &editables, sel.head, true)
+                }
+                live::Direction::Up | live::Direction::Down => {
+                    let up = matches!(direction, live::Direction::Up);
+                    let x = sel
+                        .goal_x
+                        .or_else(|| self.live_editor.read(cx).offset_x(sel.head));
+                    sel.goal_x = x;
+                    let head_editable =
+                        live::editable_at_in(&source, &blocks, &editables, sel.head);
+                    match live::neighbor_in_list(&editables, &sel.block, &head_editable, direction)
+                    {
+                        Some(target) => {
+                            let placed = x.and_then(|x| {
+                                self.live_editor.read(cx).offset_at_x_in_range(
+                                    target.range.start,
+                                    target.range.end,
+                                    x,
+                                    up,
+                                )
+                            });
+                            placed.unwrap_or(if up {
+                                target.range.end
+                            } else {
+                                target.range.start
+                            })
+                        }
+                        None => sel.head,
+                    }
+                }
+            };
+            sel.head = live::clamp_list_selection_head(
+                &source, &sel.block, &editables, sel.anchor, new_head,
+            );
+            if sel.is_empty() {
+                let caret = sel.head;
+                self.set_live_list_selection(None, cx);
+                self.live_open_at(caret, window, cx);
+            } else {
+                self.set_live_list_selection(Some(sel), cx);
+            }
+            return true;
+        }
+
+        let Some(editable) = self.live_editable.clone() else {
+            return false;
+        };
+        if matches!(editable.target, live::Target::Cell { .. }) {
+            return false;
+        }
+        let Some(block) = live::list_block_for(&lists, editable.range.start) else {
+            return false;
+        };
+        let (local_sel, local_anchor, cursor, len, at_edge, x) = {
+            let editor = self.live_editor.read(cx);
+            let sel = editor.selected_range();
+            let cursor = editor.cursor();
+            let len = editor.value().len();
+            let at_edge = match direction {
+                live::Direction::Left => cursor == 0,
+                live::Direction::Right => cursor == len,
+                live::Direction::Up => editor.on_edge_row(true),
+                live::Direction::Down => editor.on_edge_row(false),
+            };
+            (
+                sel,
+                editor.anchor_offset(),
+                cursor,
+                len,
+                at_edge,
+                editor.caret_x(),
+            )
+        };
+        let _ = (local_sel, cursor, len);
+        if !at_edge {
+            return false;
+        }
+        let Some(target) = live::neighbor_in_list(&editables, &block, &editable, direction) else {
+            return false;
+        };
+        let up = matches!(direction, live::Direction::Up | live::Direction::Left);
+        let head = match direction {
+            live::Direction::Left => target.range.end,
+            live::Direction::Right => target.range.start,
+            live::Direction::Up | live::Direction::Down => x
+                .and_then(|x| {
+                    self.live_editor.read(cx).offset_at_x_in_range(
+                        target.range.start,
+                        target.range.end,
+                        x,
+                        up,
+                    )
+                })
+                .unwrap_or(if up {
+                    target.range.end
+                } else {
+                    target.range.start
+                }),
+        };
+        let sel = LiveListSelection {
+            block,
+            anchor: local_anchor,
+            head: floor_char_boundary(&source, head),
+            goal_x: matches!(direction, live::Direction::Up | live::Direction::Down)
+                .then_some(x)
+                .flatten(),
+        };
+        if !sel.is_empty() {
+            self.set_live_list_selection(Some(sel), cx);
+        }
+        true
+    }
+
+    fn resolve_pending_list_drag(
+        &mut self,
+        frames: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let document = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            _ = document.update(cx, |this, cx| {
+                let Some(pending) = this.pending_list_drag.clone() else {
+                    return;
+                };
+                if this.live_state.focus().as_ref() != Some(&pending.block)
+                    || this.live_editor.read(cx).generation() != pending.generation
+                {
+                    this.cancel_pending_list_drag(cx);
+                    return;
+                }
+                let source = this.live_source_snapshot(cx);
+                let (_, editables) = this.live_index_for(&source);
+                let anchor = this.live_list_hit_offset(
+                    pending.press,
+                    &pending.block,
+                    &editables,
+                    None,
+                    &source,
+                    cx,
+                );
+                let head = anchor.and_then(|a| {
+                    this.live_list_hit_offset(
+                        pending.current,
+                        &pending.block,
+                        &editables,
+                        Some(a),
+                        &source,
+                        cx,
+                    )
+                });
+                if let (Some(anchor), Some(head)) = (anchor, head) {
+                    this.pending_list_drag = None;
+                    this.live_editor.update(cx, |editor, cx| editor.reveal(cx));
+                    if pending.released {
+                        if anchor != head {
+                            this.live_editor
+                                .update(cx, |editor, cx| editor.focus(window, cx));
+                            this.set_live_list_selection(
+                                Some(LiveListSelection {
+                                    block: pending.block,
+                                    anchor,
+                                    head,
+                                    goal_x: None,
+                                }),
+                                cx,
+                            );
+                        } else {
+                            this.live_open_at(anchor, window, cx);
+                        }
+                    } else {
+                        this.live_list_dragging = true;
+                        this.live_editor
+                            .update(cx, |editor, cx| editor.focus(window, cx));
+                        this.set_live_list_selection(
+                            Some(LiveListSelection {
+                                block: pending.block,
+                                anchor,
+                                head,
+                                goal_x: None,
+                            }),
+                            cx,
+                        );
+                    }
+                    return;
+                }
+                if frames > 0 {
+                    this.resolve_pending_list_drag(frames - 1, window, cx);
+                } else {
+                    this.cancel_pending_list_drag(cx);
+                }
+            });
+        });
+    }
+
+    fn auto_scroll_list_drag(&self, pointer_y: Pixels, cx: &App) {
+        let list = self.preview.read(cx).list_state();
+        let viewport = list.viewport_bounds();
+        let edge = px(12.);
+        let delta = if pointer_y < viewport.top() + edge {
+            -((viewport.top() + edge - pointer_y).min(px(16.)))
+        } else if pointer_y > viewport.bottom() - edge {
+            (pointer_y - (viewport.bottom() - edge)).min(px(16.))
+        } else {
+            return;
+        };
+        list.scroll_by(delta);
     }
 
     /// Return top-level block ranges for `source`, reusing `live_index` when
@@ -1174,6 +1844,10 @@ impl DocumentView {
         let frame = live::frame_for(source, &editable);
         let prefix = editable.line_prefix.clone();
         self.live_typing = None;
+        self.live_ime_undo_open = false;
+        self.live_list_selection = None;
+        self.live_list_dragging = false;
+        self.live_state.set_list_selection(None);
         self.live_filling = true;
         let generation = self.live_state.bump_generation();
         self.live_editor.update(cx, |editor, cx| {
@@ -1257,8 +1931,10 @@ impl DocumentView {
     }
 
     fn live_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.live_editor
-            .update(cx, |editor, cx| editor.stop_blink(cx));
+        self.live_editor.update(cx, |editor, cx| {
+            editor.set_list_selection(None, cx);
+            editor.stop_blink(cx);
+        });
         if let Some(editable) = self.live_editable.take() {
             let caret = editable.range.start + self.live_editor.read(cx).cursor();
             self.editor.update(cx, |editor, cx| {
@@ -1270,6 +1946,12 @@ impl DocumentView {
         self.live_redo.clear();
         self.live_index = None;
         self.live_typing = None;
+        self.live_ime_undo_open = false;
+        self.live_press_list_block = None;
+        self.live_list_selection = None;
+        self.live_list_dragging = false;
+        self.pending_list_drag = None;
+        self.live_state.set_list_selection(None);
         self.live_state.set(None);
         self.live_state.set_focus(None);
         self.reparse_preview();
@@ -1354,12 +2036,8 @@ impl DocumentView {
         };
         let changed = region.start + range.start..region.start + range.end;
         let caret = region.start + cursor;
-        // Typing a character at a time is one step to undo, until a pause,
-        // a move elsewhere, or a non-adjacent edit.
-        let continues = typing
-            && self.live_typing.is_some_and(|(at, place)| {
-                at.elapsed() < LIVE_TYPING_PAUSE && place == region.start
-            });
+        let delta = inserted.len() as isize - removed.len() as isize;
+        let ime_was_open = self.live_ime_undo_open;
         let step = LiveUndoStep {
             range: changed.clone(),
             removed,
@@ -1367,12 +2045,26 @@ impl DocumentView {
             caret_before: changed.start,
             caret_after: caret,
         };
-        let keep_burst = if typing {
+        let keep_burst = if ime_was_open
+            && self
+                .live_undo
+                .last_mut()
+                .is_some_and(|prev| prev.try_coalesce_ime(&step))
+        {
+            self.live_redo.clear();
+            false
+        } else if typing {
+            // Typing a character at a time is one step to undo, until a pause,
+            // a move elsewhere, or a non-adjacent edit.
+            let continues = self.live_typing.is_some_and(|(at, place)| {
+                at.elapsed() < LIVE_TYPING_PAUSE && place == region.start
+            });
             self.live_record_typing(step, continues)
         } else {
             self.live_push_undo(step);
             false
         };
+        self.live_ime_undo_open = ime_was_open && self.live_editor.read(cx).is_marked();
         self.live_typing = keep_burst.then(|| (Instant::now(), region.start));
 
         let utf16 = live::utf16_range(&source, &changed);
@@ -1395,8 +2087,19 @@ impl DocumentView {
         let (blocks, editables) = self.live_index_for(&source);
         let now = live::editable_at_in(&source, &blocks, &editables, caret);
         if now.same_place(&grown) && now.range == grown.range {
+            // Keep `live_state.focus()` and companion offsets in sync with
+            // the edited block's new byte length before the next reparse.
+            let focus = blocks
+                .iter()
+                .find(|block| block.start <= now.range.start && now.range.start <= block.end)
+                .cloned();
+            self.live_state.set_focus(focus);
             self.live_state.set(Some(now.clone()));
             self.live_editable = Some(now);
+            if delta != 0 {
+                self.live_editor
+                    .update(cx, |editor, _| editor.shift_companions(region.end, delta));
+            }
         } else {
             let selection = self.live_editor.read(cx).selected_range();
             let selection = region.start + selection.start..region.start + selection.end;
@@ -1418,6 +2121,16 @@ impl DocumentView {
         };
         if !self.live_editor.focus_handle(cx).is_focused(window) {
             return false;
+        }
+        if let Some(range) = self.live_list_range() {
+            let caret = match direction {
+                live::Direction::Left | live::Direction::Up => range.start,
+                live::Direction::Right | live::Direction::Down => range.end,
+            };
+            self.set_live_list_selection(None, cx);
+            self.live_open_at(caret, window, cx);
+            self.live_reveal(window, cx);
+            return true;
         }
         let editor = self.live_editor.read(cx);
         let selection = editor.selected_range();
@@ -1598,6 +2311,31 @@ impl DocumentView {
         if !self.live_editor.focus_handle(cx).is_focused(window) {
             return false;
         }
+        if self.live_editable.is_none() {
+            return false;
+        }
+        if let Some(range) = self.live_list_range() {
+            let source = self.live_source_snapshot(cx);
+            let line = source[..range.start].rfind('\n').map_or(0, |ix| ix + 1);
+            let prefix = &source[line..range.start];
+            let lead_len = prefix.len() - prefix.trim_start_matches(['>', ' ', '\t']).len();
+            let lead = &prefix[..lead_len];
+            let insert = smart_edit::next_list_marker(&prefix[lead_len..])
+                .map(|marker| format!("\n{lead}{marker}"))
+                .unwrap_or_else(|| "\n".to_string());
+            let caret = range.start + insert.len();
+            self.set_live_list_selection(None, cx);
+            self.apply(
+                Edit {
+                    range,
+                    text: insert,
+                    selection: caret..caret,
+                },
+                window,
+                cx,
+            );
+            return true;
+        }
         let Some(editable) = self.live_editable.clone() else {
             return false;
         };
@@ -1764,6 +2502,10 @@ impl DocumentView {
             live_log(format_args!(
                 "[live_click] bail: live_editable is None (up={up_pos:?} press={press:?})"
             ));
+            return;
+        }
+        if self.live_list_selection.is_some() || self.pending_list_drag.is_some() {
+            live_log(format_args!("[live_click] bail: list selection active"));
             return;
         }
         if self
@@ -2040,6 +2782,9 @@ impl DocumentView {
     }
 
     fn editing_selection(&self, text_len: usize, cx: &App) -> Range<usize> {
+        if let Some(range) = self.live_list_range() {
+            return range.start.min(text_len)..range.end.min(text_len);
+        }
         match &self.live_editable {
             Some(editable) => {
                 let selection = self.live_editor.read(cx).selected_range();
@@ -2798,13 +3543,128 @@ impl DocumentView {
                     cx.stop_propagation();
                 }
             }))
+            .capture_action(cx.listener(|this, _: &SelectUp, window, cx| {
+                if this.live_select_extend(live::Direction::Up, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectDown, window, cx| {
+                if this.live_select_extend(live::Direction::Down, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectLeft, window, cx| {
+                if this.live_select_extend(live::Direction::Left, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectRight, window, cx| {
+                if this.live_select_extend(live::Direction::Right, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                if let Some(sel) = this.live_list_selection.clone() {
+                    this.set_live_list_selection(
+                        Some(LiveListSelection {
+                            anchor: sel.block.start,
+                            head: sel.block.end,
+                            goal_x: None,
+                            block: sel.block,
+                        }),
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Copy, _, cx| {
+                if this.live_copy_list_selection(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Cut, window, cx| {
+                if this.live_cut_list_selection(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+                if this.live_paste_list_selection(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .capture_action(cx.listener(|this, _: &MoveToStart, window, cx| {
-                if this.live_document_edge(false, window, cx) {
+                if this.live_list_range().is_some() {
+                    this.live_collapse_list_selection(false, window, cx);
+                    cx.stop_propagation();
+                } else if this.live_document_edge(false, window, cx) {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _: &MoveToEnd, window, cx| {
-                if this.live_document_edge(true, window, cx) {
+                if this.live_list_range().is_some() {
+                    this.live_collapse_list_selection(true, window, cx);
+                    cx.stop_propagation();
+                } else if this.live_document_edge(true, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveHome, window, cx| {
+                if this.live_collapse_list_selection(false, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveEnd, window, cx| {
+                if this.live_collapse_list_selection(true, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveToStartOfLine, window, cx| {
+                if this.live_collapse_list_selection(false, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveToEndOfLine, window, cx| {
+                if this.live_collapse_list_selection(true, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveToPreviousWord, window, cx| {
+                if this.live_collapse_list_selection(false, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveToNextWord, window, cx| {
+                if this.live_collapse_list_selection(true, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectToStartOfLine, window, cx| {
+                if this.live_select_list_boundary(false, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectToEndOfLine, window, cx| {
+                if this.live_select_list_boundary(true, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectToStart, window, cx| {
+                if this.live_select_list_boundary(false, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectToEnd, window, cx| {
+                if this.live_select_list_boundary(true, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectToPreviousWordStart, window, cx| {
+                if this.live_select_list_word(false, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectToNextWordEnd, window, cx| {
+                if this.live_select_list_word(true, window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -2840,12 +3700,14 @@ impl DocumentView {
                 }
             }))
             .capture_action(cx.listener(|this, _: &Backspace, window, cx| {
-                if this.live_join(true, window, cx) {
+                if this.live_delete_list_selection(window, cx) || this.live_join(true, window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _: &Delete, window, cx| {
-                if this.live_join(false, window, cx) {
+                if this.live_delete_list_selection(window, cx) || this.live_join(false, window, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -2868,24 +3730,115 @@ impl DocumentView {
                 if event.button != MouseButton::Left {
                     return;
                 }
+                preview_ext::clear_scrollbar_clicked();
                 if this.column_drag.is_some() {
                     this.live_press = None;
+                    this.live_press_list_block = None;
                     return;
                 }
-                let editor = this.live_editor.read(cx);
-                let inside = editor.contains(event.position);
-                let bounds = editor.debug_bounds();
+                let inside = this.live_editor.read(cx).contains(event.position);
+                let bounds = this.live_editor.read(cx).debug_bounds();
+                let source = this.live_source_snapshot(cx);
+                let list_block = this.live_list_block_at_point(event.position, &source, cx);
+                let table_active = this
+                    .live_editable
+                    .as_ref()
+                    .is_some_and(|e| matches!(e.target, live::Target::Cell { .. }));
                 live_log(format_args!(
-                    "[live_down] pos={:?} inside={inside} bounds={bounds:?} editable={:?}",
+                    "[live_down] pos={:?} inside={inside} bounds={bounds:?} editable={:?} list={list_block:?}",
                     event.position,
                     this.live_editable.as_ref().map(|e| &e.target)
                 ));
+                if !event.modifiers.shift {
+                    this.cancel_pending_list_drag(cx);
+                    this.live_list_dragging = false;
+                    if this.live_list_selection.is_some() {
+                        this.set_live_list_selection(None, cx);
+                    }
+                } else if let Some(sel) = this.live_list_selection.clone() {
+                    if list_block.as_ref() == Some(&sel.block)
+                        && this.live_state.focus().as_ref() == Some(&sel.block)
+                    {
+                        let (_, editables) = this.live_index_for(&source);
+                        if let Some(head) = this.live_list_hit_offset(
+                            event.position,
+                            &sel.block,
+                            &editables,
+                            Some(sel.anchor),
+                            &source,
+                            cx,
+                        ) {
+                            GlobalState::suppress_text_selection(cx);
+                            this.live_press = None;
+                            this.live_press_list_block = None;
+                            this.set_live_list_selection(
+                                Some(LiveListSelection {
+                                    head,
+                                    goal_x: None,
+                                    ..sel
+                                }),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                            return;
+                        }
+                    } else {
+                        // Shift+click into a different top-level block exits the
+                        // active cross-item list selection cleanly.
+                        this.cancel_pending_list_drag(cx);
+                        this.live_list_dragging = false;
+                        this.set_live_list_selection(None, cx);
+                    }
+                }
                 if !inside {
                     this.live_editor
                         .update(cx, |editor, _| editor.clear_mouse_state());
                     this.live_press = Some(event.position);
+                    // Option A: suppress TextView's read-only blue highlight on
+                    // list blocks in Live Preview so dragging creates an
+                    // editable cross-item selection directly.
+                    if let Some(block) = list_block.clone() {
+                        GlobalState::suppress_text_selection(cx);
+                        this.preview
+                            .update(cx, |preview, cx| preview.clear_selection(cx));
+                        if event.modifiers.shift
+                            && this.live_state.focus().as_ref() == Some(&block)
+                        {
+                            let (_, editables) = this.live_index_for(&source);
+                            let anchor = this
+                                .live_list_selection
+                                .as_ref()
+                                .filter(|sel| sel.block == block)
+                                .map(|sel| sel.anchor)
+                                .unwrap_or_else(|| this.live_editor.read(cx).anchor_offset());
+                            if let Some(head) = this.live_list_hit_offset(
+                                event.position,
+                                &block,
+                                &editables,
+                                Some(anchor),
+                                &source,
+                                cx,
+                            ) {
+                                this.set_live_list_selection(
+                                    Some(LiveListSelection {
+                                        block,
+                                        anchor,
+                                        head,
+                                        goal_x: None,
+                                    }),
+                                    cx,
+                                );
+                                this.live_press = None;
+                                this.live_press_list_block = None;
+                                cx.stop_propagation();
+                                return;
+                            }
+                        }
+                    }
+                    this.live_press_list_block = list_block;
                 } else {
                     this.live_press = None;
+                    this.live_press_list_block = if table_active { None } else { list_block };
                 }
             }))
             .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, window, cx| {
@@ -2893,6 +3846,18 @@ impl DocumentView {
                     return;
                 }
                 if this.column_drag.is_some() {
+                    this.live_press = None;
+                    this.live_press_list_block = None;
+                    return;
+                }
+                this.live_press_list_block = None;
+                if this.live_list_dragging {
+                    this.finish_list_drag(cx);
+                    return;
+                }
+                if let Some(pending) = this.pending_list_drag.as_mut() {
+                    pending.current = event.position;
+                    pending.released = true;
                     this.live_press = None;
                     return;
                 }
@@ -2912,6 +3877,194 @@ impl DocumentView {
                 });
             }))
             .child(content)
+            .when(
+                self.live_press_list_block.is_some()
+                    || self.live_list_dragging
+                    || self.pending_list_drag.is_some(),
+                |this| this.child(self.render_live_list_drag_tracker(cx)),
+            )
+    }
+
+    /// Window-level move/up tracking for Option A cross-item list drag
+    /// selection (starting either on a rendered list item or inside the active
+    /// `LiveEditor`).
+    fn render_live_list_drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let document = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let move_doc = document.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if !phase.capture() {
+                        return;
+                    }
+                    let pressed_left = event.pressed_button == Some(MouseButton::Left);
+                    let pos = event.position;
+                    _ = move_doc.update(cx, |this, cx| {
+                        if !pressed_left || preview_ext::is_scrollbar_clicked() {
+                            this.finish_list_drag(cx);
+                            this.cancel_pending_list_drag(cx);
+                            return;
+                        }
+                        if this.live_list_dragging {
+                            if let Some(mut sel) = this.live_list_selection.clone() {
+                                let source = this.live_source_snapshot(cx);
+                                let (_, editables) = this.live_index_for(&source);
+                                this.auto_scroll_list_drag(pos.y, cx);
+                                if let Some(head) = this.live_list_hit_offset(
+                                    pos,
+                                    &sel.block,
+                                    &editables,
+                                    Some(sel.anchor),
+                                    &source,
+                                    cx,
+                                ) {
+                                    sel.head = head;
+                                    sel.goal_x = None;
+                                    this.set_live_list_selection(Some(sel), cx);
+                                }
+                            }
+                            return;
+                        }
+                        if let Some(pending) = this.pending_list_drag.as_mut() {
+                            pending.current = pos;
+                            return;
+                        }
+                        let Some(block) = this.live_press_list_block.clone() else {
+                            return;
+                        };
+                        if let Some(press) = this.live_press {
+                            let drag_px = (pos.x - press.x).abs().max((pos.y - press.y).abs());
+                            if drag_px <= px(5.) {
+                                return;
+                            }
+                            let source = this.live_source_snapshot(cx);
+                            let (_, editables) = this.live_index_for(&source);
+                            if this.live_state.focus().as_ref() == Some(&block)
+                                && let Some(anchor) = this.live_list_hit_offset(
+                                    press, &block, &editables, None, &source, cx,
+                                )
+                                && let Some(head) = this.live_list_hit_offset(
+                                    pos,
+                                    &block,
+                                    &editables,
+                                    Some(anchor),
+                                    &source,
+                                    cx,
+                                )
+                            {
+                                this.live_press = None;
+                                this.live_press_list_block = None;
+                                this.live_list_dragging = true;
+                                this.live_editor
+                                    .update(cx, |editor, cx| editor.focus(window, cx));
+                                this.set_live_list_selection(
+                                    Some(LiveListSelection {
+                                        block,
+                                        anchor,
+                                        head,
+                                        goal_x: None,
+                                    }),
+                                    cx,
+                                );
+                                return;
+                            }
+                            let Some(first) = editables
+                                .iter()
+                                .find(|e| {
+                                    block.start <= e.range.start
+                                        && e.range.end <= block.end
+                                        && !matches!(e.target, live::Target::Cell { .. })
+                                })
+                                .cloned()
+                            else {
+                                this.live_press_list_block = None;
+                                return;
+                            };
+                            this.live_press = None;
+                            this.live_press_list_block = None;
+                            let caret = first.range.end;
+                            this.live_open(&source, first, caret..caret, window, cx);
+                            let generation = this.live_editor.read(cx).generation();
+                            this.pending_list_drag = Some(PendingListDrag {
+                                block,
+                                generation,
+                                press,
+                                current: pos,
+                                released: false,
+                            });
+                            this.live_editor.update(cx, |editor, cx| editor.conceal(cx));
+                            this.resolve_pending_list_drag(20, window, cx);
+                            return;
+                        }
+                        // Started inside the active `LiveEditor`: escalate into
+                        // cross-item selection as soon as the pointer moves into
+                        // a sibling item or past the editor's bounds.
+                        if !this.live_editor.read(cx).is_selecting()
+                            || this.live_state.focus().as_ref() != Some(&block)
+                        {
+                            return;
+                        }
+                        let Some(editable) = this.live_editable.clone() else {
+                            return;
+                        };
+                        let outside = this.live_editor.read(cx).debug_bounds().is_some_and(|b| {
+                            pos.y < b.top() - px(2.) || pos.y > b.bottom() + px(2.)
+                        });
+                        let source = this.live_source_snapshot(cx);
+                        let (_, editables) = this.live_index_for(&source);
+                        let anchor = this.live_editor.read(cx).anchor_offset();
+                        let Some(head) = this.live_list_hit_offset(
+                            pos,
+                            &block,
+                            &editables,
+                            Some(anchor),
+                            &source,
+                            cx,
+                        ) else {
+                            return;
+                        };
+                        let hit_other = head < editable.range.start || head > editable.range.end;
+                        if outside || hit_other {
+                            this.live_press_list_block = None;
+                            this.live_list_dragging = true;
+                            this.live_editor
+                                .update(cx, |editor, _| editor.end_selecting());
+                            GlobalState::suppress_text_selection(cx);
+                            this.set_live_list_selection(
+                                Some(LiveListSelection {
+                                    block,
+                                    anchor,
+                                    head,
+                                    goal_x: None,
+                                }),
+                                cx,
+                            );
+                        }
+                    });
+                });
+                let up_doc = document.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if !phase.capture() || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let pos = event.position;
+                    _ = up_doc.update(cx, |this, cx| {
+                        this.live_press_list_block = None;
+                        if this.live_list_dragging {
+                            this.finish_list_drag(cx);
+                        }
+                        if let Some(pending) = this.pending_list_drag.as_mut() {
+                            pending.current = pos;
+                            pending.released = true;
+                            this.live_press = None;
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
     }
 
     fn is_split(&self, cx: &App) -> bool {
@@ -4096,5 +5249,336 @@ mod tests {
             Some(live::Target::Paragraph),
             "must remain in the paragraph after layout settles"
         );
+    }
+
+    #[gpui_kit::test]
+    fn live_preview_selects_copies_and_replaces_across_list_items(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::VisualTestContext;
+
+        let md = concat!(
+            "Intro paragraph.\n\n",
+            "1. First item\n",
+            "   - Nested item\n",
+            "2. Second item\n\n",
+            "After paragraph.\n",
+        );
+
+        let (doc, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Live,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                DocumentView::new(md.to_string(), None, LineEnding::Lf, window, cx)
+            })
+        };
+        let cx: &mut VisualTestContext = cx;
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..8 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+            }
+        };
+        settle(cx);
+
+        // Start editing the first item, then drag down past the list block's
+        // rendered sibling items.
+        let list_bounds = doc.read_with(cx, |d, cx| {
+            d.preview
+                .read(cx)
+                .list_state()
+                .bounds_for_item(1)
+                .expect("list bounds")
+        });
+        let start = point(list_bounds.left() + px(48.), list_bounds.top() + px(12.));
+        let end = point(list_bounds.left() + px(80.), list_bounds.bottom() - px(10.));
+
+        // Option A: drag directly on a rendered (unfocused) list block.
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        settle(cx);
+        cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        settle(cx);
+
+        let (selected, has_sel) = doc.read_with(cx, |d, cx| {
+            let range = d.live_list_range();
+            let text = range
+                .as_ref()
+                .and_then(|r| d.editor.read(cx).value().get(r.clone()).map(str::to_string));
+            (text, range.is_some())
+        });
+        assert!(has_sel, "expected cross-item list selection after drag");
+        let selected_text = selected.unwrap();
+        assert!(
+            selected_text.contains("Nested item") || selected_text.contains("\n"),
+            "expected selection to span across list items, got {selected_text:?}"
+        );
+
+        // Copy must preserve Markdown list markers/indentation.
+        doc.update(cx, |d, cx| {
+            assert!(d.live_copy_list_selection(cx));
+        });
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some(selected_text.as_str()));
+
+        // Simulate IME starting composition while the cross-item selection is
+        // active: replaces the whole selection in one edit and keeps mark state.
+        let live_editor = doc.read_with(cx, |d, _| d.live_editor.clone());
+        cx.update(|window, cx| {
+            live_editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "你好", Some(2..2), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let imed_source = doc.read_with(cx, |d, cx| d.editor.read(cx).value().to_string());
+        assert!(imed_source.contains("你好"), "{imed_source:?}");
+        assert_ne!(imed_source, md);
+
+        // A single Undo restores the exact original Markdown document.
+        let undone = cx.update(|window, cx| {
+            doc.update(cx, |d, cx| {
+                assert!(d.live_history(false, window, cx));
+                d.editor.read(cx).value().to_string()
+            })
+        });
+        assert_eq!(undone, md);
+
+        // Also verify Shift+Down extends from item 1 into the nested item.
+        settle(cx);
+        let first_offset = md.find("First item").unwrap() + "First item".len();
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| {
+                d.live_open_at(first_offset, window, cx);
+            });
+        });
+        settle(cx);
+        let extended = cx.update(|window, cx| {
+            doc.update(cx, |d, cx| {
+                assert!(d.live_select_extend(live::Direction::Down, window, cx));
+                let range = d.live_list_range().expect("extended list selection");
+                d.editor
+                    .read(cx)
+                    .value()
+                    .get(range)
+                    .unwrap_or_default()
+                    .to_string()
+            })
+        });
+        assert!(
+            extended.contains("- "),
+            "expected marker preserved: {extended:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn live_list_selection_survives_cjk_typing_reverse_drag_and_multi_step_ime(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{EntityInputHandler as _, VisualTestContext};
+
+        let md = concat!(
+            "Intro.\n\n",
+            "1. First item\n",
+            "   - Nested item\n",
+            "2. Second item\n\n",
+            "After.\n",
+        );
+
+        let (doc, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Live,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                DocumentView::new(md.to_string(), None, LineEnding::Lf, window, cx)
+            })
+        };
+        let cx: &mut VisualTestContext = cx;
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..8 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+            }
+        };
+        settle(cx);
+
+        // 1) Drag directly on the rendered list block, verify concealed clears.
+        let list_bounds = doc.read_with(cx, |d, cx| {
+            d.preview
+                .read(cx)
+                .list_state()
+                .bounds_for_item(1)
+                .expect("list bounds")
+        });
+        let start = point(list_bounds.left() + px(48.), list_bounds.top() + px(12.));
+        let end = point(list_bounds.left() + px(80.), list_bounds.bottom() - px(10.));
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        settle(cx);
+        cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        settle(cx);
+        let concealed_after_drag = doc.read_with(cx, |d, cx| d.live_editor.read(cx).is_concealed());
+        assert!(
+            !concealed_after_drag,
+            "concealed must clear after list drag"
+        );
+
+        // 2) Full multi-step IME sequence: n -> ni -> 你 -> Undo -> Redo.
+        let selected_range = doc.read_with(cx, |d, _| d.live_list_range().expect("list sel"));
+        let expected_after_n = {
+            let mut s = md.to_string();
+            s.replace_range(selected_range.clone(), "n");
+            s
+        };
+        let expected_after_ni = {
+            let mut s = md.to_string();
+            s.replace_range(selected_range.clone(), "ni");
+            s
+        };
+        let expected_after_commit = {
+            let mut s = md.to_string();
+            s.replace_range(selected_range.clone(), "你");
+            s
+        };
+        let live_editor = doc.read_with(cx, |d, _| d.live_editor.clone());
+
+        cx.update(|window, cx| {
+            live_editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            doc.read_with(cx, |d, cx| d.editor.read(cx).value().to_string()),
+            expected_after_n
+        );
+        assert!(doc.read_with(cx, |d, cx| d.live_editor.read(cx).is_marked()));
+
+        cx.update(|window, cx| {
+            live_editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            doc.read_with(cx, |d, cx| d.editor.read(cx).value().to_string()),
+            expected_after_ni
+        );
+        assert!(doc.read_with(cx, |d, cx| d.live_editor.read(cx).is_marked()));
+
+        cx.update(|window, cx| {
+            live_editor.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "你", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            doc.read_with(cx, |d, cx| d.editor.read(cx).value().to_string()),
+            expected_after_commit
+        );
+        assert!(!doc.read_with(cx, |d, cx| d.live_editor.read(cx).is_marked()));
+
+        // One single Undo restores original md; one Redo restores "你".
+        let undone = cx.update(|window, cx| {
+            doc.update(cx, |d, cx| {
+                assert!(d.live_history(false, window, cx));
+                d.editor.read(cx).value().to_string()
+            })
+        });
+        assert_eq!(undone, md);
+        let redone = cx.update(|window, cx| {
+            doc.update(cx, |d, cx| {
+                assert!(d.live_history(true, window, cx));
+                d.editor.read(cx).value().to_string()
+            })
+        });
+        assert_eq!(redone, expected_after_commit);
+
+        // 3) Reset to original doc, type a CJK char in item 1 (same_place fast
+        // path updates focus), then drag across items and reverse back past
+        // the anchor without stalling.
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| {
+                d.load_text(md.to_string(), None, LineEnding::Lf, window, cx);
+                d.live_open_at(md.find("First").unwrap(), window, cx);
+            });
+        });
+        settle(cx);
+        cx.update(|window, cx| {
+            live_editor.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "中", window, cx);
+            });
+        });
+        settle(cx);
+        let (focus, expected_block) = doc.read_with(cx, |d, cx| {
+            let src = d.editor.read(cx).value();
+            let (_, lists, _) = live::blocks_lists_and_editables(&src);
+            (d.live_state.focus(), lists.into_iter().next())
+        });
+        assert_eq!(
+            focus, expected_block,
+            "same_place fast path must keep live_state.focus() in sync"
+        );
+
+        // Verify dragging back through anchor (head == anchor) never stalls.
+        doc.update(cx, |d, cx| {
+            let block = expected_block.clone().unwrap();
+            let anchor = block.start + 6;
+            d.live_list_dragging = true;
+            d.set_live_list_selection(
+                Some(LiveListSelection {
+                    block: block.clone(),
+                    anchor,
+                    head: anchor + 8,
+                    goal_x: None,
+                }),
+                cx,
+            );
+            d.set_live_list_selection(
+                Some(LiveListSelection {
+                    block: block.clone(),
+                    anchor,
+                    head: anchor,
+                    goal_x: None,
+                }),
+                cx,
+            );
+            assert!(
+                d.live_list_selection.is_some(),
+                "must keep anchor while dragging through anchor == head"
+            );
+            assert!(d.live_list_range().is_none());
+            d.set_live_list_selection(
+                Some(LiveListSelection {
+                    block,
+                    anchor,
+                    head: anchor - 3,
+                    goal_x: None,
+                }),
+                cx,
+            );
+            assert_eq!(d.live_list_range(), Some(anchor - 3..anchor));
+            d.finish_list_drag(cx);
+        });
     }
 }

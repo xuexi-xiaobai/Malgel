@@ -805,6 +805,14 @@ pub(crate) fn take_scrollbar_clicked() -> bool {
     SCROLLBAR_CLICKED.swap(false, Ordering::Relaxed)
 }
 
+pub(crate) fn is_scrollbar_clicked() -> bool {
+    SCROLLBAR_CLICKED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn clear_scrollbar_clicked() {
+    SCROLLBAR_CLICKED.store(false, Ordering::Relaxed);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WheelAction {
     ScrollTo(Pixels),
