@@ -126,6 +126,7 @@ pub fn write_recovery_text(
     })
 }
 
+#[cfg(test)]
 pub fn write_recovery(id: &str, recovery: &Recovery) -> std::io::Result<()> {
     write_recovery_text(id, recovery.path.as_deref(), &recovery.text, recovery.crlf)
 }

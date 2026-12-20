@@ -8,8 +8,6 @@ use std::ops::Range;
 
 use markdown::mdast::Node;
 
-use crate::analysis::preview_parse_options;
-
 /// Which configurable color applies to a Markdown span in the editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyntaxKind {
@@ -38,8 +36,9 @@ pub fn scan_ast(root: &Node, source: &str) -> Vec<SyntaxSpan> {
 }
 
 /// Collect syntax highlight spans from `source`.
+#[cfg(test)]
 pub fn scan(source: &str) -> Vec<SyntaxSpan> {
-    let Ok(root) = markdown::to_mdast(source, &preview_parse_options()) else {
+    let Ok(root) = markdown::to_mdast(source, &crate::analysis::preview_parse_options()) else {
         return Vec::new();
     };
     scan_ast(&root, source)
