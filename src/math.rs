@@ -107,6 +107,10 @@ pub fn to_typst(tex: &str) -> Result<String, String> {
 /// - `\bigl`/`\bigr`/`\Bigl`/`\Bigr`/`\biggl`/`\biggr`/`\Biggl`/`\Biggr` hit
 ///   an empty match arm in `tylax` and silently drop their delimiters, whereas
 ///   `\big`/`\Big`/`\bigg`/`\Bigg` pass the delimiter through.
+/// - `\left`/`\right`/`\middle` do not map `\lbrack`/`\rbrack`/`\lparen`/
+///   `\rparen` in `tylax`'s `convert_delimiter`, leaking raw commands.
+/// - `gathered` is omitted from `tylax`'s environment dispatch and leaks
+///   `/* Begin gathered */` / `/* End gathered */`; map it to `split`.
 /// - Simple `\frac`/`\tfrac` emit `num/den` without a trailing space, gluing
 ///   into a following token (e.g. `\frac{T}{H}\rho` -> `T/Hrho`).
 fn preprocess_latex(tex: &str) -> Cow<'_, str> {
@@ -166,6 +170,52 @@ fn preprocess_latex(tex: &str) -> Cow<'_, str> {
             buf.push_str(&tex[copied..cmd_start]);
             buf.push_str(replacement);
             copied = i;
+        } else if matches!(name, "left" | "right" | "middle") {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'\\' {
+                let d_start = j;
+                let mut k = j + 1;
+                while k < bytes.len() && bytes[k].is_ascii_alphabetic() {
+                    k += 1;
+                }
+                if let Some(delim) = lr_delimiter_alias_replacement(&tex[j + 1..k]) {
+                    let buf = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(tex.len() + 8);
+                        s.push_str(&tex[..copied]);
+                        s
+                    });
+                    buf.push_str(&tex[copied..d_start]);
+                    buf.push_str(delim);
+                    copied = k;
+                    i = k;
+                }
+            }
+        } else if matches!(name, "begin" | "end")
+            && let Some(arg_end) = skip_tex_arg(tex, i)
+        {
+            let mut ws = i;
+            while ws < arg_end && bytes[ws].is_ascii_whitespace() {
+                ws += 1;
+            }
+            if let Some(env_raw) = tex
+                .get(ws..arg_end)
+                .and_then(|s| s.strip_prefix('{'))
+                .and_then(|s| s.strip_suffix('}'))
+                && env_raw.trim() == "gathered"
+            {
+                let buf = out.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(tex.len() + 8);
+                    s.push_str(&tex[..copied]);
+                    s
+                });
+                buf.push_str(&tex[copied..ws]);
+                buf.push_str("{split}");
+                copied = arg_end;
+                i = arg_end;
+            }
         } else if matches!(name, "frac" | "tfrac") {
             if let Some(arg1_end) = skip_tex_arg(tex, i)
                 && let Some(arg2_end) = skip_tex_arg(tex, arg1_end)
@@ -207,6 +257,16 @@ fn big_delimiter_replacement(name: &str) -> Option<&'static str> {
         "Bigl" | "Bigr" => Some(r"\Big"),
         "biggl" | "biggr" => Some(r"\bigg"),
         "Biggl" | "Biggr" => Some(r"\Bigg"),
+        _ => None,
+    }
+}
+
+fn lr_delimiter_alias_replacement(name: &str) -> Option<&'static str> {
+    match name {
+        "lbrack" => Some("["),
+        "rbrack" => Some("]"),
+        "lparen" => Some("("),
+        "rparen" => Some(")"),
         _ => None,
     }
 }
@@ -841,5 +901,57 @@ mod tests {
                 "failed to typeset:\n{tex}\n->\n{typst}"
             );
         }
+    }
+
+    #[test]
+    fn fixes_left_right_alias_delimiters_and_gathered() {
+        let eq12 = to_typst(
+            r"F(x_1, x_2,\ldots , x_K,\lambda) = U(x_1, x_2,\ldots , x_K) - \lambda \left\lbrack \mathop{\sum}\limits_{r = 1}^K x_r R_i - \mathop{\sum}\limits_{i = 1}^{n - 1} t_i R_i\right\rbrack\tag{12}",
+        )
+        .unwrap();
+        assert!(
+            !eq12.contains(r"\lbrack") && !eq12.contains(r"\rbrack"),
+            "{eq12}"
+        );
+        assert!(
+            checked_typst(
+                r"F = U - \lambda \left\lbrack \sum_{r=1}^K x_r R_i - \sum_{i=1}^{n-1} t_i R_i \right\rbrack\tag{12}",
+                MathStyle::Display
+            )
+            .is_ok()
+        );
+        assert!(checked_typst(r"\left\lparen a + b \right\rparen", MathStyle::Display).is_ok());
+        assert!(
+            checked_typst(
+                r"\left\lbrack a \middle\lbrack b \right\rbrack",
+                MathStyle::Display
+            )
+            .is_ok()
+        );
+        let lparen = to_typst(r"\left\lparen a + b \right\rparen").unwrap();
+        assert!(
+            !lparen.contains(r"\lparen") && !lparen.contains(r"\rparen"),
+            "{lparen}"
+        );
+
+        // Standalone `\lbrack` outside `\left`/`\right`/`\middle` stays valid.
+        assert!(checked_typst(r"\lbrack x \rbrack", MathStyle::Inline).is_ok());
+
+        // `\begin{gathered}...\end{gathered}` must not leak `/* Begin gathered */`.
+        let gathered = to_typst(r"\begin{gathered} a = b \\ c = d \end{gathered}\tag{18}").unwrap();
+        assert!(!gathered.contains("/*"), "{gathered}");
+        assert!(
+            checked_typst(
+                r"\begin{gathered} \sum_{i=1}^n x_i = a \\ b = c \end{gathered}\tag{18}",
+                MathStyle::Display
+            )
+            .is_ok()
+        );
+
+        // Do not rewrite inside `\text{...}`.
+        assert!(
+            preprocess_latex(r"\text{\left\lbrack \begin{gathered}}")
+                == r"\text{\left\lbrack \begin{gathered}}"
+        );
     }
 }
