@@ -2,6 +2,8 @@
 //! showing it, and everything that follows its edits (statistics, scroll
 //! sync, spelling, crash recovery).
 
+mod find;
+
 use std::{
     ops::Range,
     path::{Path, PathBuf},
@@ -19,19 +21,21 @@ use gpui_kit::{
         GlobalState, TextView, TextViewState,
         actions::{SelectDown, SelectLeft, SelectRight, SelectUp},
         input::{Diagnostic, DiagnosticSeverity},
+        text::RangeHighlight,
     },
     canvas,
     component::{
-        ActiveTheme as _, ElementExt as _, RopeExt as _,
+        ActiveTheme as _, ElementExt as _, RopeExt as _, Theme,
         clipboard::Clipboard,
         input::{
             Backspace, Copy, Cut, Delete, Editor, EditorState, Enter, IndentInline, InputEvent,
-            MoveDown, MoveEnd, MoveHome, MoveLeft, MoveRight, MoveToEnd, MoveToEndOfLine,
-            MoveToNextWord, MoveToPreviousWord, MoveToStart, MoveToStartOfLine, MoveUp,
-            OutdentInline, Paste, Redo, SelectAll, SelectToEnd, SelectToEndOfLine,
-            SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStart, SelectToStartOfLine,
-            TabSize, TextDecoration, TextDecorationCollection, Undo,
+            InputState, MoveDown, MoveEnd, MoveHome, MoveLeft, MoveRight, MoveToEnd,
+            MoveToEndOfLine, MoveToNextWord, MoveToPreviousWord, MoveToStart, MoveToStartOfLine,
+            MoveUp, OutdentInline, Paste, Redo, Replace, Search, SelectAll, SelectToEnd,
+            SelectToEndOfLine, SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStart,
+            SelectToStartOfLine, TabSize, TextDecoration, TextDecorationCollection, Undo,
         },
+        menu::{ContextMenuExt as _, PopupMenuItem},
         native_menu::NativeMenu,
         resizable::{h_resizable, resizable_panel},
         v_flex,
@@ -370,6 +374,8 @@ pub struct DocumentView {
     preview_width: Pixels,
     /// In-flight symmetric text-column width drag (persisted on mouse release).
     column_drag: Option<ColumnDrag>,
+    /// Lazily initialized read-only find bar for Preview and Live Preview modes.
+    preview_find: Option<find::PreviewFind>,
     last_layout: Layout,
     _subscriptions: Vec<Subscription>,
 }
@@ -421,6 +427,10 @@ impl DocumentView {
                 if rows != this.synced_preview_rows {
                     this.sync_preview(true, cx);
                 }
+                this.refresh_preview_find_on_preview_change(&preview, cx);
+            }),
+            cx.observe_global::<Theme>(|this, cx| {
+                this.refresh_preview_find_theme(cx);
             }),
             cx.observe_global_in::<AppSettings>(window, |this, window, cx| {
                 this.apply_settings(window, cx);
@@ -519,6 +529,7 @@ impl DocumentView {
             editor_width: px(0.),
             preview_width: px(0.),
             column_drag: None,
+            preview_find: None,
             last_layout: if settings.focus_mode {
                 Layout::Editor
             } else {
@@ -547,6 +558,337 @@ impl DocumentView {
 
     pub fn source(&self) -> &SharedString {
         &self.source
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision as u64
+    }
+
+    /// Open Find (or Replace when `replace` is true) for the active view mode.
+    pub fn find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::shows_editor(cx) {
+            if self.is_split(cx) {
+                self.set_scroll_driver(ScrollDriver::Editor);
+            }
+            self.editor
+                .update(cx, |editor, cx| editor.open_search(replace, cx));
+            return;
+        }
+        if replace {
+            cx.emit(DocumentEvent::Notify(tr!("find.replace_unavailable")));
+            return;
+        }
+        let mode = if Self::is_live(cx) {
+            find::FindMode::Live
+        } else {
+            find::FindMode::Preview
+        };
+        let prefill = self.preview_find_prefill(cx);
+        if self.preview_find.is_none() {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder(tr!("find.placeholder")));
+            let subscription = cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => this.on_preview_find_changed(cx),
+                    InputEvent::PressEnter { shift, .. } => {
+                        this.step_preview_find(!shift, cx);
+                    }
+                    _ => {}
+                },
+            );
+            self.preview_find = Some(find::PreviewFind::new(input, mode, subscription));
+        }
+        if let Some(find) = self.preview_find.as_mut() {
+            find.open_with(mode, prefill.as_deref(), window, cx);
+        }
+        self.apply_preview_find(true, cx);
+        cx.notify();
+    }
+
+    fn preview_find_prefill(&self, cx: &App) -> Option<String> {
+        let candidate = if Self::is_live(cx) {
+            self.live_list_range()
+                .and_then(|range| self.source.get(range).map(str::to_string))
+                .or_else(|| {
+                    if self.live_editable.is_some() {
+                        let editor = self.live_editor.read(cx);
+                        let range = editor.selected_range();
+                        editor
+                            .value()
+                            .get(range)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    let selected = self.preview.read(cx).selected_text();
+                    (!selected.is_empty()).then_some(selected)
+                })
+        } else {
+            let selected = self.preview.read(cx).selected_text();
+            (!selected.is_empty()).then_some(selected)
+        };
+        candidate.as_deref().and_then(find::sanitize_prefill)
+    }
+
+    fn on_preview_find_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = self.preview_find.as_mut() else {
+            return;
+        };
+        if !find.open {
+            return;
+        }
+        let query = find.input.read(cx).value();
+        find.state.set_query(&query);
+        self.apply_preview_find(true, cx);
+        cx.notify();
+    }
+
+    fn step_preview_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(find) = self.preview_find.as_mut() else {
+            return;
+        };
+        if !find.open {
+            return;
+        }
+        find.state.step(forward);
+        self.apply_preview_find(true, cx);
+        cx.notify();
+    }
+
+    fn close_preview_find(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(find) = self.preview_find.as_mut() {
+            if !find.open {
+                return;
+            }
+            find.close();
+        } else {
+            return;
+        }
+        self.preview
+            .update(cx, |preview, cx| preview.clear_range_highlights(cx));
+        if restore_focus {
+            let target = if Self::is_live(cx) && self.live_editor_is_mounted(cx) {
+                self.live_editor.focus_handle(cx)
+            } else {
+                self.preview.read(cx).focus_handle().clone()
+            };
+            target.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn live_editor_is_mounted(&mut self, cx: &App) -> bool {
+        if self.source.trim().is_empty() {
+            return true;
+        }
+        if self.live_editable.is_none() {
+            return false;
+        }
+        let Some(focus) = self.live_state.focus() else {
+            return false;
+        };
+        let source = self.source.clone();
+        let (blocks, _) = self.live_index_for(&source);
+        let Some(block_ix) = find::block_index_for_offset(&blocks, focus.start) else {
+            return false;
+        };
+        self.preview
+            .read(cx)
+            .list_state()
+            .bounds_for_item(block_ix)
+            .is_some()
+    }
+
+    fn refresh_preview_find_on_preview_change(
+        &mut self,
+        preview: &Entity<TextViewState>,
+        cx: &mut Context<Self>,
+    ) {
+        let should_refresh = self.preview_find.as_ref().is_some_and(|find| {
+            if !find.open {
+                return false;
+            }
+            let rendered = preview.read(cx).rendered_text();
+            find.last_rendered.as_ref() != Some(&rendered)
+        });
+        if should_refresh {
+            self.apply_preview_find(false, cx);
+            cx.notify();
+        }
+    }
+
+    fn refresh_preview_find_theme(&mut self, cx: &mut Context<Self>) {
+        let colors = find::highlight_colors(cx);
+        let should_refresh = self
+            .preview_find
+            .as_ref()
+            .is_some_and(|find| find.open && find.last_colors != Some(colors));
+        if should_refresh {
+            self.apply_preview_find(false, cx);
+            cx.notify();
+        }
+    }
+
+    fn apply_preview_find(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let colors @ (all_bg, active_bg) = find::highlight_colors(cx);
+        let mode = if Self::is_live(cx) {
+            find::FindMode::Live
+        } else {
+            find::FindMode::Preview
+        };
+        let rendered = self.preview.read(cx).rendered_text();
+        let source = self.source.clone();
+
+        enum FollowUp {
+            Preview {
+                highlights: Vec<RangeHighlight>,
+                reveal: Option<Range<usize>>,
+            },
+            Clear,
+            LiveHighlight {
+                range: Range<usize>,
+                reveal: bool,
+            },
+            LiveBlock {
+                offset: usize,
+            },
+        }
+
+        let follow_up = 'follow_up: {
+            let Some(find) = self.preview_find.as_mut() else {
+                return;
+            };
+            if !find.open {
+                return;
+            }
+            if find.state.set_mode(mode) {
+                find.last_rendered = None;
+                find.last_source = None;
+            }
+            find.last_colors = Some(colors);
+            match mode {
+                find::FindMode::Preview => {
+                    if find.last_rendered.as_ref() != Some(&rendered) || !find.state.has_text() {
+                        find.state.sync_text(rendered.as_str());
+                        find.last_rendered = Some(rendered.clone());
+                    }
+                    find.last_source = None;
+                    find.snippet = None;
+                    if find.state.query().is_empty() || find.state.is_empty() {
+                        FollowUp::Clear
+                    } else {
+                        let ranges = find.state.matched_ranges();
+                        let current = find.state.current_match();
+                        let current_ix = current.as_ref().map(|(ix, _, _)| *ix);
+                        let mut highlights = Vec::with_capacity(ranges.len());
+                        for (ix, range) in ranges.iter().enumerate() {
+                            if Some(ix) != current_ix {
+                                highlights.push(RangeHighlight::new(range.clone(), all_bg));
+                            }
+                        }
+                        let active_range = current.map(|(_, _, range)| range);
+                        if let Some(range) = &active_range {
+                            highlights.push(RangeHighlight::new(range.clone(), active_bg));
+                        }
+                        FollowUp::Preview {
+                            highlights,
+                            reveal: reveal.then_some(active_range).flatten(),
+                        }
+                    }
+                }
+                find::FindMode::Live => {
+                    find.last_rendered = Some(rendered.clone());
+                    let source_changed = find.last_source.as_ref().is_none_or(|prev| {
+                        prev.len() != source.len() || prev.as_ref() != source.as_ref()
+                    });
+                    if source_changed || !find.state.has_text() {
+                        find.state.sync_text(source.as_ref());
+                        find.last_source = Some(source.clone());
+                    }
+                    let Some((_, _, active_range)) = find.state.current_match() else {
+                        find.snippet = None;
+                        break 'follow_up FollowUp::Clear;
+                    };
+                    let in_live_focus = self.live_state.focus().as_ref().is_some_and(|block| {
+                        active_range.start < block.end && active_range.end > block.start
+                    }) || self.live_editable.as_ref().is_some_and(|editable| {
+                        active_range.start < editable.range.end
+                            && active_range.end > editable.range.start
+                    });
+                    let mapped = (!in_live_focus && rendered.source() == source.as_ref())
+                        .then(|| rendered.range_for_source(active_range.clone()))
+                        .flatten();
+                    if let Some(mapped) = mapped {
+                        find.snippet = None;
+                        FollowUp::LiveHighlight {
+                            range: mapped,
+                            reveal,
+                        }
+                    } else {
+                        find.snippet = Some(find::context_snippet(
+                            &source,
+                            &active_range,
+                            find::SNIPPET_RADIUS_CHARS,
+                        ));
+                        if reveal {
+                            FollowUp::LiveBlock {
+                                offset: active_range.start,
+                            }
+                        } else {
+                            FollowUp::Clear
+                        }
+                    }
+                }
+            }
+        };
+
+        match follow_up {
+            FollowUp::Clear => {
+                self.preview
+                    .update(cx, |preview, cx| preview.clear_range_highlights(cx));
+            }
+            FollowUp::Preview { highlights, reveal } => {
+                self.preview.update(cx, |preview, cx| {
+                    let _ = preview.set_range_highlights(highlights, cx);
+                    if let Some(range) = reveal {
+                        let _ = preview.reveal_range(range, cx);
+                    }
+                });
+            }
+            FollowUp::LiveHighlight { range, reveal } => {
+                self.preview.update(cx, |preview, cx| {
+                    let _ = preview
+                        .set_range_highlights([RangeHighlight::new(range.clone(), active_bg)], cx);
+                    if reveal {
+                        let _ = preview.reveal_range(range, cx);
+                    }
+                });
+            }
+            FollowUp::LiveBlock { offset } => {
+                self.preview
+                    .update(cx, |preview, cx| preview.clear_range_highlights(cx));
+                if !source.trim().is_empty() {
+                    let (blocks, _) = self.live_index_for(&source);
+                    if let Some(block) = find::block_index_for_offset(&blocks, offset) {
+                        self.preview.update(cx, |preview, cx| {
+                            preview.list_state().scroll_to_reveal_item(block);
+                            cx.notify();
+                        });
+                        self.flash_heading_block(block, cx);
+                    }
+                }
+            }
+        }
     }
 
     pub fn analysis(&self) -> &Arc<Analysis> {
@@ -702,6 +1044,9 @@ impl DocumentView {
         self.set_scroll_driver(ScrollDriver::Editor);
         self.revision += 1;
         self.focus_block = None;
+        if self.preview_find.as_ref().is_some_and(|find| find.open) && Self::is_live(cx) {
+            self.apply_preview_find(false, cx);
+        }
         self.schedule_analysis(debounce, cx);
         cx.notify();
     }
@@ -818,6 +1163,11 @@ impl DocumentView {
         if effective_layout != self.last_layout {
             self.last_layout = effective_layout;
             self.column_drag = None;
+        }
+        if Self::shows_editor(cx) {
+            self.close_preview_find(false, window, cx);
+        } else if self.preview_find.as_ref().is_some_and(|find| find.open) {
+            self.apply_preview_find(false, cx);
         }
         if Self::is_live(cx) && self.live_editable.is_none() {
             let caret = self.editor.read(cx).cursor();
@@ -991,6 +1341,9 @@ impl DocumentView {
             .menu(tr!("menu.copy_rich"), Box::new(CopyRichText))
             .separator()
             .menu(tr!("menu.select_all"), Box::new(SelectAll))
+            .separator()
+            .menu(tr!("menu.find"), Box::new(Search))
+            .menu(tr!("menu.replace"), Box::new(Replace))
     }
 
     // ---------------------------------------------------------------------
@@ -3370,6 +3723,7 @@ impl DocumentView {
         let measured = !self.is_split(cx) || self.preview_width > px(0.);
         crate::html_inline::set_column_width(f32::from(pane_width - inset * 2.));
         let is_empty = self.source.trim().is_empty();
+        let preview_menu = self.preview.clone();
 
         div()
             .id("preview-pane")
@@ -3483,6 +3837,29 @@ impl DocumentView {
                 });
             })
             .child(self.render_column_handles("preview", pane_width, inset, measured, cx))
+            .context_menu(move |menu, _, cx| {
+                // Snapshot selection at menu build time: clicking a PopupMenuItem
+                // runs capture-phase mouse-down that may clear selection first.
+                let (selected, preview_focus) = {
+                    let preview = preview_menu.read(cx);
+                    (preview.selected_text(), preview.focus_handle().clone())
+                };
+                let has_selection = !selected.is_empty();
+                let copy_item = PopupMenuItem::new(tr!("menu.copy"))
+                    .disabled(!has_selection)
+                    .action(Box::new(Copy))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(selected.clone()));
+                    });
+                let menu = menu.action_context(preview_focus).item(copy_item);
+                if Self::is_live(cx) {
+                    menu.separator().menu(tr!("menu.find"), Box::new(Search))
+                } else {
+                    menu.menu(tr!("menu.select_all"), Box::new(SelectAll))
+                        .separator()
+                        .menu(tr!("menu.find"), Box::new(Search))
+                }
+            })
     }
 
     /// Live Preview: the preview, editing in place. Keys at the edges of the
@@ -3497,13 +3874,21 @@ impl DocumentView {
             let inset = column_inset(pane_width, width_rems, cx);
             let measured = self.preview_width > px(0.) || !self.is_split(cx);
             crate::html_inline::set_column_width(f32::from(pane_width - inset * 2.));
+            let live_focus = self.live_editor.focus_handle(cx);
             div()
+                .id("live-empty-pane")
                 .relative()
                 .size_full()
                 .bg(cx.theme().background)
                 .pl(inset)
                 .pr(inset)
                 .py_8()
+                .context_menu(move |menu, _, _| {
+                    menu.action_context(live_focus.clone())
+                        .menu(tr!("menu.paste"), Box::new(Paste))
+                        .separator()
+                        .menu(tr!("menu.find"), Box::new(Search))
+                })
                 .child(self.live_editor.clone())
                 .child(self.render_column_handles("live-empty", pane_width, inset, measured, cx))
                 .on_prepaint(move |bounds, _, cx| {
@@ -4274,6 +4659,12 @@ impl Render for DocumentView {
             .relative()
             .size_full()
             .child(body)
+            .when_some(
+                self.preview_find
+                    .as_ref()
+                    .filter(|find| find.open && !Self::shows_editor(cx)),
+                |this, find| this.child(find.render(cx)),
+            )
             .when(self.column_drag.is_some(), |this| {
                 this.child(self.render_column_drag_tracker(cx))
             })
@@ -5579,6 +5970,391 @@ mod tests {
             );
             assert_eq!(d.live_list_range(), Some(anchor - 3..anchor));
             d.finish_list_drag(cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn preview_find_matches_navigates_closes_and_rejects_replace(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::VisualTestContext;
+        use std::sync::{Arc, Mutex};
+
+        let md = "Alpha one\n\nalpha two\n\nALPHA three\n";
+        let (doc, notifications, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Preview,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            let notes: Arc<Mutex<Vec<SharedString>>> = Arc::default();
+            let notes_sub = notes.clone();
+            let (doc, cx) = cx.add_window_view(|window, cx| {
+                let doc = DocumentView::new(md.to_string(), None, LineEnding::Lf, window, cx);
+                doc
+            });
+            let _sub = cx.update(|_, cx| {
+                cx.subscribe(&doc, move |_, event: &DocumentEvent, _| {
+                    let DocumentEvent::Notify(msg) = event;
+                    notes_sub.lock().unwrap().push(msg.clone());
+                })
+            });
+            std::mem::forget(_sub);
+            (doc, notes, cx)
+        };
+        let cx: &mut VisualTestContext = cx;
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+            }
+        };
+        settle(cx);
+
+        // Replace is unavailable in Preview and must not touch hidden editor.
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| d.find(true, window, cx));
+        });
+        assert_eq!(notifications.lock().unwrap().len(), 1);
+        doc.read_with(cx, |d, cx| {
+            assert!(d.preview_find.is_none());
+            assert!(!d.editor.read(cx).search_session().is_active());
+        });
+
+        // Open Find and type "alpha" via InputState (exercises InputEvent::Change).
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| d.find(false, window, cx));
+        });
+        settle(cx);
+        let input = doc.read_with(cx, |d, _| {
+            d.preview_find.as_ref().expect("preview_find").input.clone()
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "alpha", window, cx);
+            });
+        });
+        settle(cx);
+
+        doc.read_with(cx, |d, _| {
+            let find = d.preview_find.as_ref().unwrap();
+            assert!(find.open);
+            assert_eq!(find.state.len(), 3);
+            assert_eq!(find.state.current_match().map(|(ix, _, _)| ix), Some(0));
+            assert_eq!(d.source().as_ref(), md);
+            assert!(!d.is_dirty());
+        });
+
+        // Enter moves forward; Shift+Enter moves backward and wraps.
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        doc.read_with(cx, |d, _| {
+            assert_eq!(
+                d.preview_find
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .current_match()
+                    .map(|(ix, _, _)| ix),
+                Some(1)
+            );
+        });
+
+        cx.simulate_keystrokes("shift-enter");
+        settle(cx);
+        doc.read_with(cx, |d, _| {
+            assert_eq!(
+                d.preview_find
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .current_match()
+                    .map(|(ix, _, _)| ix),
+                Some(0)
+            );
+        });
+
+        cx.simulate_keystrokes("shift-enter");
+        settle(cx);
+        doc.read_with(cx, |d, _| {
+            assert_eq!(
+                d.preview_find
+                    .as_ref()
+                    .unwrap()
+                    .state
+                    .current_match()
+                    .map(|(ix, _, _)| ix),
+                Some(2)
+            );
+        });
+
+        // Escape closes the bar and clears snapshot state without mutating document.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        doc.read_with(cx, |d, _| {
+            let find = d.preview_find.as_ref().unwrap();
+            assert!(!find.open);
+            assert!(find.last_rendered.is_none());
+            assert_eq!(d.source().as_ref(), md);
+            assert!(!d.is_dirty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn live_find_navigates_without_closing_editor_or_mutating_source(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::VisualTestContext;
+        use std::sync::{Arc, Mutex};
+
+        let md = "First alpha hit and second alpha hit.\n\nThird alpha paragraph.\n";
+        let (doc, notifications, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Live,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            let notes: Arc<Mutex<Vec<SharedString>>> = Arc::default();
+            let notes_sub = notes.clone();
+            let (doc, cx) = cx.add_window_view(|window, cx| {
+                DocumentView::new(md.to_string(), None, LineEnding::Lf, window, cx)
+            });
+            let _sub = cx.update(|_, cx| {
+                cx.subscribe(&doc, move |_, event: &DocumentEvent, _| {
+                    let DocumentEvent::Notify(msg) = event;
+                    notes_sub.lock().unwrap().push(msg.clone());
+                })
+            });
+            std::mem::forget(_sub);
+            (doc, notes, cx)
+        };
+        let cx: &mut VisualTestContext = cx;
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+            }
+        };
+        settle(cx);
+
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| d.live_open_at(0, window, cx));
+        });
+        settle(cx);
+        let (rev_before, undo_before, editable_before) = doc.read_with(cx, |d, _| {
+            (
+                d.revision(),
+                d.live_undo.len(),
+                d.live_editable.as_ref().map(|e| e.range.clone()),
+            )
+        });
+        assert!(editable_before.is_some());
+
+        // Replace emits Notify without touching hidden editor or live state.
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| d.find(true, window, cx));
+        });
+        assert_eq!(notifications.lock().unwrap().len(), 1);
+        doc.read_with(cx, |d, cx| {
+            assert!(!d.editor.read(cx).search_session().is_active());
+            assert_eq!(
+                d.live_editable.as_ref().map(|e| e.range.clone()),
+                editable_before
+            );
+        });
+
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| d.find(false, window, cx));
+        });
+        settle(cx);
+        let input = doc.read_with(cx, |d, _| d.preview_find.as_ref().unwrap().input.clone());
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "alpha", window, cx);
+            });
+        });
+        settle(cx);
+
+        let snippet_0 = doc.read_with(cx, |d, _| {
+            let find = d.preview_find.as_ref().unwrap();
+            assert_eq!(find.state.len(), 3);
+            assert_eq!(find.state.current_match().map(|(ix, _, _)| ix), Some(0));
+            find.snippet.clone()
+        });
+        assert!(
+            snippet_0.is_some(),
+            "match inside active live block should expose a context snippet"
+        );
+
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        let snippet_1 = doc.read_with(cx, |d, _| {
+            let find = d.preview_find.as_ref().unwrap();
+            assert_eq!(find.state.current_match().map(|(ix, _, _)| ix), Some(1));
+            find.snippet.clone()
+        });
+        assert!(snippet_1.is_some());
+        assert_ne!(snippet_0, snippet_1);
+
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        doc.read_with(cx, |d, _| {
+            let find = d.preview_find.as_ref().unwrap();
+            assert_eq!(find.state.current_match().map(|(ix, _, _)| ix), Some(2));
+            assert_eq!(d.revision(), rev_before);
+            assert_eq!(d.live_undo.len(), undo_before);
+            assert_eq!(
+                d.live_editable.as_ref().map(|e| e.range.clone()),
+                editable_before
+            );
+            assert_eq!(d.source().as_ref(), md);
+            assert!(!d.is_dirty());
+        });
+
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        doc.read_with(cx, |d, _| {
+            assert!(!d.preview_find.as_ref().unwrap().open);
+            assert_eq!(
+                d.live_editable.as_ref().map(|e| e.range.clone()),
+                editable_before
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn preview_context_menu_copy_writes_snapshotted_selection(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::VisualTestContext;
+
+        let md = "Hello preview world\n";
+        let (doc, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Preview,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                DocumentView::new(md.to_string(), None, LineEnding::Lf, window, cx)
+            })
+        };
+        let cx: &mut VisualTestContext = cx;
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+            }
+        };
+        settle(cx);
+
+        doc.update(cx, |d, cx| {
+            d.preview.update(cx, |preview, cx| preview.select_all(cx));
+        });
+        settle(cx);
+        let expected = doc.read_with(cx, |d, cx| d.preview.read(cx).selected_text());
+        assert!(expected.contains("Hello preview world"), "{expected:?}");
+
+        let center = doc.read_with(cx, |d, cx| d.preview.read(cx).bounds().center());
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Right,
+            position: center,
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        settle(cx);
+
+        // Even if the live selection is cleared before the menu item fires,
+        // Copy writes the selection snapshotted when the menu opened.
+        doc.update(cx, |d, cx| {
+            d.preview
+                .update(cx, |preview, cx| preview.clear_selection(cx));
+        });
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some(expected.as_str()));
+    }
+
+    #[gpui_kit::test]
+    fn editor_and_split_find_open_editor_search(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::VisualTestContext;
+
+        let (doc, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Editor,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                DocumentView::new(
+                    "hello world\n".to_string(),
+                    None,
+                    LineEnding::Lf,
+                    window,
+                    cx,
+                )
+            })
+        };
+        let cx: &mut VisualTestContext = cx;
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| d.find(false, window, cx));
+        });
+        doc.read_with(cx, |d, cx| {
+            let session = d.editor.read(cx).search_session();
+            assert!(session.is_active());
+            assert!(!session.replace_mode);
+            assert!(d.preview_find.is_none());
+        });
+
+        // Switch to Split, set scroll driver to Preview, then invoke Replace.
+        cx.update(|_, cx| {
+            AppSettings::update(cx, |settings| settings.layout = Layout::Split);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| {
+                d.set_scroll_driver(ScrollDriver::Preview);
+                d.find(true, window, cx);
+            });
+        });
+        doc.read_with(cx, |d, cx| {
+            let session = d.editor.read(cx).search_session();
+            assert!(session.is_active());
+            assert!(session.replace_mode);
+            assert_eq!(d.scroll_driver, ScrollDriver::Editor);
+            assert!(d.preview_find.is_none());
         });
     }
 }

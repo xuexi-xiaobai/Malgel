@@ -92,6 +92,7 @@ pub fn build(cx: &App) -> Vec<Menu> {
 
     let mut file = vec![
         MenuItem::action(tr!("menu.new"), NewFile),
+        MenuItem::action(tr!("menu.new_tab"), NewTab),
         MenuItem::action(tr!("menu.open"), Open),
         MenuItem::action(tr!("menu.open_folder"), OpenFolder),
         submenu(tr!("menu.open_recent"), recent),
@@ -119,6 +120,12 @@ pub fn build(cx: &App) -> Vec<Menu> {
         file.push(MenuItem::action(tr!("menu.quit"), Quit));
     }
 
+    let effective_layout = if settings.focus_mode {
+        Layout::Editor
+    } else {
+        settings.layout
+    };
+
     let mut edit = vec![
         MenuItem::action(tr!("menu.undo"), Undo),
         MenuItem::action(tr!("menu.redo"), Redo),
@@ -130,7 +137,7 @@ pub fn build(cx: &App) -> Vec<Menu> {
         MenuItem::action(tr!("menu.select_all"), SelectAll),
         MenuItem::separator(),
         MenuItem::action(tr!("menu.find"), Search),
-        MenuItem::action(tr!("menu.replace"), Replace),
+        MenuItem::action(tr!("menu.replace"), Replace).disabled(!effective_layout.shows_editor()),
     ];
     if !macos {
         edit.push(MenuItem::separator());
@@ -300,18 +307,66 @@ mod tests {
         });
         cx.read(|cx| {
             let menus = build(cx);
-            let view = menus.iter().find(|menu| menu.name == "View").unwrap();
+            let view = menus
+                .iter()
+                .find(|menu| menu.name == tr!("menu.view"))
+                .unwrap();
             let checked: Vec<_> = view
                 .items
                 .iter()
                 .filter(|item| item.is_checked())
                 .map(|item| match item {
-                    MenuItem::Action { name, .. } => name.to_string(),
-                    _ => String::new(),
+                    MenuItem::Action { name, .. } => name.clone(),
+                    _ => SharedString::default(),
                 })
                 .collect();
-            assert_eq!(checked, ["Preview", "Sync scrolling", "Line numbers"]);
+            assert_eq!(
+                checked,
+                [
+                    tr!("menu.preview"),
+                    tr!("menu.sync_scrolling"),
+                    tr!("menu.line_numbers"),
+                ]
+            );
         });
+    }
+
+    #[gpui_kit::test]
+    fn replace_disabled_without_editor(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        for (layout, focus_mode, expected_disabled) in [
+            (Layout::Editor, false, false),
+            (Layout::Split, false, false),
+            (Layout::Preview, false, true),
+            (Layout::Live, false, true),
+            (Layout::Preview, true, false),
+            (Layout::Live, true, false),
+        ] {
+            cx.update(|cx| {
+                cx.set_global(AppSettings(Settings {
+                    layout,
+                    focus_mode,
+                    ..Settings::default()
+                }));
+            });
+            cx.read(|cx| {
+                let menus = build(cx);
+                let edit = menus
+                    .iter()
+                    .find(|menu| menu.name == tr!("menu.edit"))
+                    .unwrap();
+                let replace = edit
+                    .items
+                    .iter()
+                    .find(|item| matches!(item, MenuItem::Action { name, .. } if name == &tr!("menu.replace")))
+                    .unwrap();
+                assert_eq!(
+                    replace.is_disabled(),
+                    expected_disabled,
+                    "layout={layout:?}, focus_mode={focus_mode}"
+                );
+            });
+        }
     }
 
     #[gpui_kit::test]

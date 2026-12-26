@@ -5,7 +5,10 @@
 
 use std::rc::Rc;
 
-use gpui_kit::{Action, App, KeyBinding, KeyBindingContextPredicate, SharedString, actions};
+use gpui_kit::{
+    Action, App, KeyBinding, KeyBindingContextPredicate, SharedString, actions,
+    component::input::{Replace, Search},
+};
 use serde::Deserialize;
 
 use crate::settings::{Appearance, Layout};
@@ -14,6 +17,7 @@ actions!(
     malgel,
     [
         NewFile,
+        NewTab,
         DeleteCells,
         ClearCells,
         Open,
@@ -143,7 +147,11 @@ pub fn bind_keys(cx: &mut App) {
     // `secondary` is Command on macOS and Control elsewhere.
     let bindings = [
         key("secondary-n", NewFile, None, cx),
+        key("secondary-t", NewTab, workspace, cx),
         key("secondary-o", Open, None, cx),
+        key("secondary-f", Search, workspace, cx),
+        #[cfg(not(target_os = "macos"))]
+        key("ctrl-h", Replace, workspace, cx),
         key("secondary-s", Save, workspace, cx),
         key("secondary-shift-s", SaveAs, workspace, cx),
         key("secondary-shift-e", ExportHtml, workspace, cx),

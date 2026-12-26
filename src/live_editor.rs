@@ -34,7 +34,7 @@ use gpui_kit::{
             Backspace, Copy, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine,
             DeleteToNextWordEnd, DeleteToPreviousWordStart, Enter, MoveDown, MoveEnd, MoveHome,
             MoveLeft, MoveRight, MoveToEnd, MoveToEndOfLine, MoveToNextWord, MoveToPreviousWord,
-            MoveToStart, MoveToStartOfLine, MoveUp, Paste, SelectAll, SelectToEnd,
+            MoveToStart, MoveToStartOfLine, MoveUp, Paste, Search, SelectAll, SelectToEnd,
             SelectToEndOfLine, SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStart,
             SelectToStartOfLine,
         },
@@ -47,7 +47,7 @@ use gpui_kit::{
 use markdown::mdast::AlignKind;
 
 use crate::{
-    actions::{ClearCells, DeleteCells, FollowLink},
+    actions::{Bold, ClearCells, DeleteCells, FollowLink, InlineCode, InsertLink, Italic},
     live::Neighbor,
     live_inline::{self, Analysis, Display, Mode, Style},
     live_table::TableModel,
@@ -123,6 +123,19 @@ pub enum LiveEditorEvent {
 /// The padding of a table cell, as GPUI Kit draws it.
 const CELL_PADDING_X: f32 = 12.;
 const CELL_PADDING_Y: f32 = 7.;
+
+/// What the editor's right-click menu shows for the current editing state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextMenuMode {
+    /// A cross-item list selection owned by `DocumentView`.
+    ListSelection,
+    /// Multiple cells selected inside a table.
+    TableCells,
+    /// Single-cell text editing inside a table.
+    TableText,
+    /// A normal paragraph, heading, code, or math block.
+    Paragraph,
+}
 
 /// Where to put the caret once the editor is drawn.
 #[derive(Debug, Clone, Copy)]
@@ -823,6 +836,20 @@ impl LiveEditor {
     /// Whether table cells are selected (and keys act on them).
     pub fn has_cell_selection(&self) -> bool {
         self.selected_cells().is_some()
+    }
+
+    fn context_menu_mode(&self) -> ContextMenuMode {
+        if self.list_selection.is_some() {
+            ContextMenuMode::ListSelection
+        } else if matches!(self.frame, Frame::Table(_)) {
+            if self.has_cell_selection() {
+                ContextMenuMode::TableCells
+            } else {
+                ContextMenuMode::TableText
+            }
+        } else {
+            ContextMenuMode::Paragraph
+        }
     }
 
     /// Whether the editor was drawn at `point` (and handles a click there).
@@ -1900,16 +1927,64 @@ impl Render for LiveEditor {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .child(content)
             .children(popover);
-        if table {
-            editor
-                .context_menu(|menu, _, _| {
-                    menu.menu(tr!("table.delete_cells"), Box::new(DeleteCells))
+        let weak = cx.entity().downgrade();
+        let focus_handle = self.focus_handle.clone();
+        editor
+            .context_menu(move |menu, window, cx| {
+                let Some((mode, has_selection)) = weak
+                    .read_with(cx, |this, _| {
+                        (this.context_menu_mode(), !this.selection.is_empty())
+                    })
+                    .ok()
+                else {
+                    return menu;
+                };
+                // Target the editor so actions bubble through live-pane's
+                // cross-item list capture handlers and reach Workspace.
+                let menu = menu.action_context(focus_handle.clone());
+                match mode {
+                    ContextMenuMode::ListSelection => menu
+                        .menu(tr!("menu.cut"), Box::new(Cut))
+                        .menu(tr!("menu.copy"), Box::new(Copy))
+                        .menu(tr!("menu.paste"), Box::new(Paste))
+                        .separator()
+                        .menu(tr!("menu.select_all"), Box::new(SelectAll))
+                        .separator()
+                        .menu(tr!("menu.find"), Box::new(Search)),
+                    ContextMenuMode::TableCells => menu
+                        .menu(tr!("table.delete_cells"), Box::new(DeleteCells))
                         .menu(tr!("table.clear_cells"), Box::new(ClearCells))
-                })
-                .into_any_element()
-        } else {
-            editor.into_any_element()
-        }
+                        .separator()
+                        .menu(tr!("menu.find"), Box::new(Search)),
+                    ContextMenuMode::TableText => menu
+                        .menu(tr!("table.delete_cells"), Box::new(DeleteCells))
+                        .menu(tr!("table.clear_cells"), Box::new(ClearCells))
+                        .separator()
+                        .menu_with_disabled(tr!("menu.cut"), Box::new(Cut), !has_selection)
+                        .menu_with_disabled(tr!("menu.copy"), Box::new(Copy), !has_selection)
+                        .menu(tr!("menu.paste"), Box::new(Paste))
+                        .menu(tr!("menu.select_all"), Box::new(SelectAll))
+                        .separator()
+                        .menu(tr!("menu.find"), Box::new(Search)),
+                    ContextMenuMode::Paragraph => menu
+                        .menu_with_disabled(tr!("menu.cut"), Box::new(Cut), !has_selection)
+                        .menu_with_disabled(tr!("menu.copy"), Box::new(Copy), !has_selection)
+                        .menu(tr!("menu.paste"), Box::new(Paste))
+                        .separator()
+                        .menu(tr!("menu.select_all"), Box::new(SelectAll))
+                        .separator()
+                        .submenu(tr!("menu.format"), window, cx, |submenu, _, _| {
+                            submenu
+                                .menu(tr!("menu.bold"), Box::new(Bold))
+                                .menu(tr!("menu.italic"), Box::new(Italic))
+                                .menu(tr!("menu.inline_code"), Box::new(InlineCode))
+                                .menu(tr!("menu.link"), Box::new(InsertLink))
+                        })
+                        .separator()
+                        .menu(tr!("menu.find"), Box::new(Search)),
+                }
+            })
+            .into_any_element()
     }
 }
 
@@ -2396,4 +2471,60 @@ fn utf16_to_byte(text: &str, units: usize) -> usize {
         count += ch.len_utf16();
     }
     text.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::AppContext as _;
+
+    #[gpui_kit::test]
+    fn context_menu_mode_covers_all_states(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            let editor = cx.new(LiveEditor::new);
+            editor.update(cx, |editor, cx| {
+                // Default paragraph with empty selection.
+                assert_eq!(editor.context_menu_mode(), ContextMenuMode::Paragraph);
+                assert!(editor.selection.is_empty());
+
+                // Paragraph with non-empty selection.
+                editor.set_value(
+                    "hello world".into(),
+                    0,
+                    Mode::Prose,
+                    Frame::Text,
+                    String::new(),
+                    1,
+                    cx,
+                );
+                editor.selection = 0..5;
+                assert_eq!(editor.context_menu_mode(), ContextMenuMode::Paragraph);
+                assert!(!editor.selection.is_empty());
+
+                // Cross-item list selection overrides paragraph.
+                editor.set_list_selection(Some(0..5), cx);
+                assert_eq!(editor.context_menu_mode(), ContextMenuMode::ListSelection);
+
+                // Table with single cell (no head, or head == anchor) is text mode.
+                let table = Frame::Table(TableModel {
+                    rows: Vec::new(),
+                    aligns: Vec::new(),
+                    active: (0, 0),
+                });
+                editor.set_value("cell".into(), 0, Mode::Prose, table, String::new(), 2, cx);
+                assert_eq!(editor.context_menu_mode(), ContextMenuMode::TableText);
+                editor.cell_anchor = Some((0, 0));
+                editor.cell_head = Some((0, 0));
+                assert_eq!(editor.context_menu_mode(), ContextMenuMode::TableText);
+
+                // Table with multi-cell selection hides text editing mode.
+                editor.cell_head = Some((0, 1));
+                assert_eq!(editor.context_menu_mode(), ContextMenuMode::TableCells);
+
+                // Cross-item list selection still takes precedence if set.
+                editor.set_list_selection(Some(0..4), cx);
+                assert_eq!(editor.context_menu_mode(), ContextMenuMode::ListSelection);
+            });
+        });
+    }
 }

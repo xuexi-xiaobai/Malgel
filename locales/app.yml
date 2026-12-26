@@ -423,6 +423,48 @@ files.title:
   es: "Archivos"
   zh-CN: "文件"
   ja: "ファイル"
+find.close:
+  en: "Close"
+  fr: "Fermer"
+  es: "Cerrar"
+  zh-CN: "关闭"
+  ja: "閉じる"
+find.count:
+  en: "%{current} of %{total}"
+  fr: "%{current} sur %{total}"
+  es: "%{current} de %{total}"
+  zh-CN: "%{current} / %{total}"
+  ja: "%{current} / %{total}"
+find.next:
+  en: "Next match"
+  fr: "Occurrence suivante"
+  es: "Coincidencia siguiente"
+  zh-CN: "下一个匹配项"
+  ja: "次の一致"
+find.no_results:
+  en: "No results"
+  fr: "Aucun résultat"
+  es: "Sin resultados"
+  zh-CN: "无结果"
+  ja: "結果なし"
+find.placeholder:
+  en: "Find…"
+  fr: "Rechercher…"
+  es: "Buscar…"
+  zh-CN: "查找…"
+  ja: "検索…"
+find.previous:
+  en: "Previous match"
+  fr: "Occurrence précédente"
+  es: "Coincidencia anterior"
+  zh-CN: "上一个匹配项"
+  ja: "前の一致"
+find.replace_unavailable:
+  en: "Switch to Editor or Split to replace text."
+  fr: "Passez en mode Éditeur ou Divisé pour remplacer du texte."
+  es: "Cambia a Editor o Dividido para reemplazar texto."
+  zh-CN: "请切换到编辑或分栏视图以替换文本。"
+  ja: "テキストを置換するには、エディターまたは分割表示に切り替えてください。"
 heading.none:
   en: "No headings in this document"
   fr: "Aucun titre dans ce document"
@@ -705,6 +747,12 @@ menu.new:
   es: "Nuevo"
   zh-CN: "新建"
   ja: "新規"
+menu.new_tab:
+  en: "New Tab"
+  fr: "Nouvel onglet"
+  es: "Nueva pestaña"
+  zh-CN: "新建标签页"
+  ja: "新規タブ"
 menu.no_recent:
   en: "No recent files"
   fr: "Aucun fichier récent"
@@ -933,6 +981,18 @@ reveal.save_first:
   es: "Guarda el documento para darle una ubicación."
   zh-CN: "保存文档后它才会有位置。"
   ja: "書類を保存すると場所が決まります。"
+settings.appearance.description:
+  en: "Follow the system or choose light or dark appearance."
+  fr: "Suivre le système ou choisir une apparence claire ou sombre."
+  es: "Seguir al sistema o elegir una apariencia clara u oscura."
+  zh-CN: "跟随系统，或固定使用浅色或深色外观。"
+  ja: "システムに従うか、ライトまたはダークの外観を選びます。"
+settings.appearance.title:
+  en: "Appearance"
+  fr: "Apparence"
+  es: "Apariencia"
+  zh-CN: "外观"
+  ja: "外観"
 settings.language.description:
   en: "Menus, dialogs and messages. Corrections to translations are welcome on GitHub."
   fr: "Menus, boîtes de dialogue et messages. Les corrections de traduction sont les bienvenues sur GitHub."
@@ -1371,6 +1431,12 @@ table.no_table:
   es: "Coloca el cursor en una tabla para ordenarla."
   zh-CN: "请将光标放在表格中再整理。"
   ja: "表を整えるには、カーソルを表の中に置いてください。"
+tabs.close:
+  en: "Close Tab"
+  fr: "Fermer l’onglet"
+  es: "Cerrar pestaña"
+  zh-CN: "关闭标签页"
+  ja: "タブを閉じる"
 tabs.new:
   en: "New document"
   fr: "Nouveau document"
@@ -1383,6 +1449,12 @@ title.dark:
   es: "Usar apariencia oscura"
   zh-CN: "使用深色外观"
   ja: "ダークモードにする"
+title.edited:
+  en: "— Edited"
+  fr: "— Modifié"
+  es: "— Editado"
+  zh-CN: "— 已编辑"
+  ja: "— 編集済み"
 title.light:
   en: "Use light appearance"
   fr: "Utiliser l’apparence claire"

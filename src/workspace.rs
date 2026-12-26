@@ -14,10 +14,10 @@ use std::{
 };
 
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, EntityId, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    PathPromptOptions, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, UniformListScrollHandle, Window, WindowBounds,
+    Anchor, App, AppContext as _, Bounds, Context, Entity, EntityId, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, UniformListScrollHandle, Window, WindowBounds,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, IndexPath, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
@@ -26,16 +26,16 @@ use gpui_kit::{
         command::{Command, CommandItem, CommandState},
         dialog::DialogFooter,
         h_flex,
-        input::{Escape, Input, InputState},
+        input::{Escape, Input, InputState, Replace, Search},
         link::Link,
-        menu::AppMenuBar,
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{AppMenuBar, ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
         notification::Notification,
         radio::RadioGroup,
         resizable::{h_resizable, resizable_panel},
         scroll::ScrollableElement as _,
         status_bar::StatusBar,
         switch::Switch,
+        tooltip::Tooltip,
         v_flex,
     },
     div,
@@ -71,7 +71,9 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 enum AfterConfirm {
     NewFile,
-    OpenDialog,
+    /// Open the file picker. When `Some(id)`, the user already chose to
+    /// discard unsaved changes on that document.
+    OpenDialog(Option<EntityId>),
     OpenPath(PathBuf),
     /// Open a linked document in place of the current one, at a heading.
     OpenLink(PathBuf, Option<String>),
@@ -107,6 +109,7 @@ pub struct Workspace {
     active: usize,
     headings: Entity<CommandState>,
     outline_scroll: UniformListScrollHandle,
+    tab_scroll: ScrollHandle,
     file_tree: Entity<FileTree>,
     app_menu_bar: Entity<AppMenuBar>,
 
@@ -184,6 +187,7 @@ impl Workspace {
             active: 0,
             headings,
             outline_scroll: UniformListScrollHandle::new(),
+            tab_scroll: ScrollHandle::new(),
             file_tree,
             app_menu_bar,
             window_title: String::new(),
@@ -401,10 +405,25 @@ impl Workspace {
             return;
         }
         self.active = ix.min(self.documents.len() - 1);
+        self.tab_scroll.scroll_to_item(self.active);
         self.focus_active(window, cx);
         self.sync_file_tree(cx);
         self.save_session(window, cx);
         cx.notify();
+    }
+
+    fn activate_document(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.document_index(id) {
+            self.activate(ix, window, cx);
+        }
+    }
+
+    fn request_close_tab(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.document_index(id) else {
+            return;
+        };
+        let doc = self.documents[ix].clone();
+        self.confirm_unsaved(doc, AfterConfirm::CloseDocument(id), window, cx);
     }
 
     fn focus_active(&self, window: &mut Window, cx: &mut App) {
@@ -432,6 +451,16 @@ impl Workspace {
     /// Open `paths`: as tabs when tabs are on, otherwise in place of the
     /// current document (asking about unsaved changes first).
     fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_paths_inner(paths, None, window, cx);
+    }
+
+    fn open_paths_inner(
+        &mut self,
+        paths: Vec<PathBuf>,
+        confirmed_discard: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tabs = AppSettings::get(cx).tabs;
         for path in paths {
             let path = path.canonicalize().unwrap_or(path);
@@ -443,15 +472,12 @@ impl Workspace {
                 self.activate(ix, window, cx);
                 continue;
             }
-            let active = self.active_document().read(cx);
-            if !tabs && active.is_dirty() {
+            let active_doc = self.active_document();
+            let active_id = active_doc.entity_id();
+            let active_dirty = active_doc.read(cx).is_dirty();
+            if !tabs && active_dirty && confirmed_discard != Some(active_id) {
                 // One document at a time: settle this one first.
-                self.confirm_unsaved(
-                    self.active_document().clone(),
-                    AfterConfirm::OpenPath(path),
-                    window,
-                    cx,
-                );
+                self.confirm_unsaved(active_doc.clone(), AfterConfirm::OpenPath(path), window, cx);
                 return;
             }
             self.load_path(path, Placement::Default, None, window, cx);
@@ -468,6 +494,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let path = path.canonicalize().unwrap_or(path);
+        let (target_id, target_revision) = {
+            let active = self.active_document();
+            (active.entity_id(), active.read(cx).revision())
+        };
         let read_path = path.clone();
         let task = cx
             .background_executor()
@@ -476,23 +507,43 @@ impl Workspace {
             let result = task.await;
             _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(loaded) => {
-                    AppSettings::update(cx, |settings| settings.push_recent(&path));
+                    let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    if let Some(ix) = this
+                        .documents
+                        .iter()
+                        .position(|doc| doc.read(cx).path() == Some(&canonical))
+                    {
+                        this.activate(ix, window, cx);
+                        if let Some(anchor) = anchor {
+                            let existing = this.documents[ix].clone();
+                            this.reveal_anchor(&existing, &anchor, window, cx);
+                        }
+                        return;
+                    }
+                    AppSettings::update(cx, |settings| settings.push_recent(&canonical));
                     let doc = cx.new(|cx| {
                         DocumentView::new(
                             loaded.text,
-                            Some(path.clone()),
+                            Some(canonical),
                             loaded.line_ending,
                             window,
                             cx,
                         )
                     });
-                    let active = this.active_document().read(cx);
-                    let replace = active.is_blank()
-                        || match placement {
-                            Placement::Default => !AppSettings::get(cx).tabs,
-                            Placement::NewTab => false,
-                            Placement::ReplaceActive => true,
-                        };
+                    let (active_id, active_is_blank, active_revision) = {
+                        let active = this.active_document();
+                        let doc_ref = active.read(cx);
+                        (active.entity_id(), doc_ref.is_blank(), doc_ref.revision())
+                    };
+                    let replace = should_replace_target(
+                        placement,
+                        AppSettings::get(cx).tabs,
+                        active_id,
+                        target_id,
+                        active_is_blank,
+                        active_revision,
+                        target_revision,
+                    );
                     if replace {
                         this.replace_active(doc.clone(), window, cx);
                     } else {
@@ -524,6 +575,14 @@ impl Workspace {
         } else {
             self.replace_active(doc, window, cx);
         }
+    }
+
+    fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        if AppSettings::get(cx).focus_mode {
+            AppSettings::update(cx, |settings| settings.focus_mode = false);
+        }
+        let doc = cx.new(|cx| DocumentView::new(String::new(), None, LineEnding::Lf, window, cx));
+        self.add_document(doc, true, window, cx);
     }
 
     fn notify_error(&self, message: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
@@ -781,11 +840,11 @@ impl Workspace {
 
     fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
         if AppSettings::get(cx).tabs {
-            self.prompt_open(window, cx);
+            self.prompt_open(None, window, cx);
         } else {
             self.confirm_unsaved(
                 self.active_document().clone(),
-                AfterConfirm::OpenDialog,
+                AfterConfirm::OpenDialog(None),
                 window,
                 cx,
             );
@@ -825,7 +884,8 @@ impl Workspace {
     }
 
     fn close_document(&mut self, _: &CloseDocument, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.shows_tabs(cx) {
+        if !should_close_document_instead_of_window(AppSettings::get(cx).tabs, self.documents.len())
+        {
             self.confirm_close(AfterConfirm::CloseWindow, window, cx);
             return;
         }
@@ -913,11 +973,21 @@ impl Workspace {
                                 .outline()
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let next = discard_next.clone();
                                     let id = discard_doc.entity_id();
-                                    discard_doc.update(cx, |doc, _| doc.discard_recovery());
+                                    let next = match discard_next.clone() {
+                                        AfterConfirm::OpenDialog(_) => {
+                                            AfterConfirm::OpenDialog(Some(id))
+                                        }
+                                        other => other,
+                                    };
+                                    let is_closing = matches!(
+                                        next,
+                                        AfterConfirm::CloseWindow | AfterConfirm::Quit
+                                    );
                                     _ = discard.update(cx, |this, cx| {
-                                        this.discarded.insert(id);
+                                        if is_closing {
+                                            this.discarded.insert(id);
+                                        }
                                         this.focus_active(window, cx);
                                         this.run_after_confirm(next, window, cx)
                                     });
@@ -962,7 +1032,9 @@ impl Workspace {
     ) {
         match next {
             AfterConfirm::NewFile => self.new_document(window, cx),
-            AfterConfirm::OpenDialog => self.prompt_open(window, cx),
+            AfterConfirm::OpenDialog(confirmed_discard) => {
+                self.prompt_open(confirmed_discard, window, cx)
+            }
             AfterConfirm::OpenPath(path) => {
                 self.load_path(path, Placement::Default, None, window, cx)
             }
@@ -981,6 +1053,11 @@ impl Workspace {
                 if pending {
                     self.confirm_close(next, window, cx);
                     return;
+                }
+                for doc in &self.documents {
+                    if self.discarded.contains(&doc.entity_id()) {
+                        doc.update(cx, |doc, _| doc.discard_recovery());
+                    }
                 }
                 self.save_session(window, cx);
                 self.closing = true;
@@ -1145,7 +1222,12 @@ impl Workspace {
         });
     }
 
-    fn prompt_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn prompt_open(
+        &mut self,
+        confirmed_discard: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1157,9 +1239,7 @@ impl Workspace {
                 return;
             };
             _ = this.update_in(cx, |this, window, cx| {
-                for path in paths {
-                    this.load_path(path, Placement::Default, None, window, cx);
-                }
+                this.open_paths_inner(paths, confirmed_discard, window, cx);
             });
         })
         .detach();
@@ -1492,16 +1572,23 @@ impl Workspace {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = AppSettings::get(cx);
         let layout = settings.layout;
+        let appearance = settings.appearance;
+        let focus_mode = settings.focus_mode;
         let is_dark = cx.theme().is_dark();
+        let muted = cx.theme().muted_foreground;
         let show_menu_bar = !cfg!(target_os = "macos");
         let workspace = cx.weak_entity();
-        let doc = self.active_document().read(cx);
+        let (doc_name, doc_dirty) = {
+            let doc = self.active_document().read(cx);
+            (doc.name(), doc.is_dirty())
+        };
+        let (appearance_icon, appearance_tooltip) = appearance_trigger(appearance, is_dark);
 
         let layout_button = |id: &'static str, icon: IconName, tooltip: SharedString, value| {
             Button::new(id)
                 .icon(Icon::new(icon))
                 .tooltip(tooltip)
-                .selected(!settings.focus_mode && layout == value)
+                .selected(!focus_mode && layout == value)
         };
 
         TitleBar::new()
@@ -1510,38 +1597,56 @@ impl Workspace {
                     this.confirm_close(AfterConfirm::CloseWindow, window, cx)
                 });
             })
+            .when(show_menu_bar, |this| {
+                this.child(
+                    h_flex()
+                        .id("title-bar-menus")
+                        .debug_selector(|| "title-bar-menus".to_string())
+                        // Take clicks for menu items rather than the title
+                        // bar's drag area behind them on Windows.
+                        .occlude()
+                        .h_full()
+                        .w(rems(19.))
+                        .min_w_0()
+                        .flex_shrink(1.0)
+                        .overflow_hidden()
+                        .child(self.app_menu_bar.clone()),
+                )
+            })
             .child(
+                // Bounded middle region keeps the title clear of menus and
+                // buttons while remaining draggable.
                 h_flex()
-                    .h_full()
+                    .id("title-bar-title")
+                    .debug_selector(|| "title-bar-title".to_string())
                     .flex_1()
-                    .min_w_0()
-                    .when(show_menu_bar, |this| this.child(self.app_menu_bar.clone())),
-            )
-            .child(
-                // The document name, centered on the window like native title bars.
-                h_flex()
-                    .absolute()
-                    .inset_0()
+                    .min_w(rems(5.))
+                    .px_2()
+                    .overflow_hidden()
                     .justify_center()
                     .gap_1p5()
                     .text_sm()
                     .child(
                         div()
+                            .min_w_0()
                             .font_weight(FontWeight::MEDIUM)
                             .truncate()
-                            .child(doc.name()),
+                            .child(doc_name),
                     )
-                    .when(doc.is_dirty(), |this| {
+                    .when(doc_dirty, |this| {
                         this.child(
                             div()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("— Edited"),
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_color(muted)
+                                .child(tr!("title.edited")),
                         )
                     }),
             )
             .child(
                 h_flex()
                     .id("title-bar-buttons")
+                    .debug_selector(|| "title-bar-buttons".to_string())
                     // Take clicks for these buttons rather than the title
                     // bar's drag area behind them, which on Windows would
                     // treat them as clicks on the caption.
@@ -1593,25 +1698,41 @@ impl Workspace {
                             .ghost()
                             .small()
                             .compact()
-                            .icon(Icon::new(if is_dark {
-                                IconName::Sun
-                            } else {
-                                IconName::Moon
-                            }))
-                            .tooltip(if is_dark {
-                                tr!("title.light")
-                            } else {
-                                tr!("title.dark")
-                            })
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(ToggleAppearance), cx)
+                            .icon(Icon::new(appearance_icon))
+                            .tooltip(appearance_tooltip)
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                [Appearance::System, Appearance::Light, Appearance::Dark]
+                                    .into_iter()
+                                    .fold(menu, |menu, option| {
+                                        menu.item(
+                                            PopupMenuItem::new(appearance_label(option))
+                                                .checked(appearance == option)
+                                                .on_click(move |_, window, cx| {
+                                                    window.dispatch_action(
+                                                        Box::new(SetAppearance(option)),
+                                                        cx,
+                                                    );
+                                                }),
+                                        )
+                                    })
                             }),
                     ),
             )
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let (border, tab_bar, tab_active_bg, tab_active_fg, muted_fg, list_hover, list_active) = {
+            let theme = cx.theme();
+            (
+                theme.border,
+                theme.tab_bar,
+                theme.tab_active,
+                theme.tab_active_foreground,
+                theme.muted_foreground,
+                theme.list_hover,
+                theme.list_active,
+            )
+        };
         h_flex()
             .id("tabs")
             .h(px(34.))
@@ -1619,94 +1740,131 @@ impl Workspace {
             .px_1()
             .gap_0p5()
             .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.tab_bar)
-            .overflow_x_scrollbar()
-            .children(self.documents.iter().enumerate().map(|(ix, doc)| {
-                let doc = doc.read(cx);
-                let active = ix == self.active;
-                let dirty = doc.is_dirty();
-                let theme = cx.theme();
+            .border_color(border)
+            .bg(tab_bar)
+            .child(
                 h_flex()
-                    .id(("tab", ix))
-                    .group("tab")
-                    .h(px(28.))
-                    .max_w(px(220.))
-                    .flex_none()
-                    .pl_3()
-                    .pr_1()
-                    .gap_1()
-                    .rounded_md()
-                    .text_sm()
-                    .cursor_pointer()
-                    .when(active, |this| {
-                        this.bg(theme.tab_active)
-                            .text_color(theme.tab_active_foreground)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!active, |this| {
-                        this.text_color(theme.muted_foreground)
-                            .hover(|style| style.bg(theme.list_hover))
-                    })
-                    .child(div().truncate().child(doc.name()))
-                    .child(
-                        div()
-                            .size(px(18.))
+                    .id("tabs-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .gap_0p5()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.tab_scroll)
+                    .children(self.documents.iter().enumerate().map(|(ix, doc)| {
+                        let id = doc.entity_id();
+                        let (name, dirty, path) = {
+                            let doc_ref = doc.read(cx);
+                            (doc_ref.name(), doc_ref.is_dirty(), doc_ref.path().cloned())
+                        };
+                        let active = ix == self.active;
+                        let tooltip_path = path
+                            .as_ref()
+                            .map(|p| SharedString::from(p.display().to_string()));
+                        let reveal = reveal_label();
+                        let workspace = cx.weak_entity();
+                        h_flex()
+                            .id(("tab", id.as_u64()))
+                            .group("tab")
+                            .h(px(28.))
+                            .max_w(px(220.))
                             .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .hover(|style| style.bg(theme.list_active))
-                            .child(div().when(dirty, |this| {
-                                this.child(
-                                    div().size(px(7.)).rounded_full().bg(theme.muted_foreground),
-                                )
-                                .group_hover("tab", |style| style.invisible())
-                            }))
+                            .pl_3()
+                            .pr_1()
+                            .gap_1()
+                            .rounded_md()
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(active, |this| {
+                                this.bg(tab_active_bg)
+                                    .text_color(tab_active_fg)
+                                    .font_weight(FontWeight::MEDIUM)
+                            })
+                            .when(!active, |this| {
+                                this.text_color(muted_fg)
+                                    .hover(move |style| style.bg(list_hover))
+                            })
+                            .when_some(tooltip_path, |this, path| {
+                                this.tooltip(move |window, cx| {
+                                    Tooltip::new(path.clone()).build(window, cx)
+                                })
+                            })
+                            .child(div().truncate().child(name))
                             .child(
                                 div()
-                                    .absolute()
-                                    .invisible()
-                                    .when(active && !dirty, |this| this.visible())
-                                    .group_hover("tab", |style| style.visible())
-                                    .child(Icon::new(IconName::Close).xsmall()),
+                                    .id(("tab-close", id.as_u64()))
+                                    .size(px(18.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .hover(move |style| style.bg(list_active))
+                                    .child(div().when(dirty, |this| {
+                                        this.child(div().size(px(7.)).rounded_full().bg(muted_fg))
+                                            .group_hover("tab", |style| style.invisible())
+                                    }))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .invisible()
+                                            .when(active && !dirty, |this| this.visible())
+                                            .group_hover("tab", |style| style.visible())
+                                            .child(Icon::new(IconName::Close).xsmall()),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.request_close_tab(id, window, cx);
+                                        }),
+                                    ),
                             )
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let doc = this.documents[ix].clone();
-                                    let id = doc.entity_id();
-                                    this.confirm_unsaved(
-                                        doc,
-                                        AfterConfirm::CloseDocument(id),
-                                        window,
-                                        cx,
-                                    );
+                                    this.activate_document(id, window, cx);
                                 }),
-                            ),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, window, cx| {
-                            let doc = this.documents[ix].clone();
-                            let id = doc.entity_id();
-                            this.confirm_unsaved(doc, AfterConfirm::CloseDocument(id), window, cx);
-                        }),
-                    )
-            }))
+                            )
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.request_close_tab(id, window, cx);
+                                }),
+                            )
+                            .context_menu(move |menu, _, _| {
+                                let close_workspace = workspace.clone();
+                                let reveal_path = path.clone();
+                                let has_path = reveal_path.is_some();
+                                menu.item(PopupMenuItem::new(tr!("tabs.close")).on_click(
+                                    move |_, window, cx| {
+                                        _ = close_workspace.update(cx, |this, cx| {
+                                            this.request_close_tab(id, window, cx);
+                                        });
+                                    },
+                                ))
+                                .item(
+                                    PopupMenuItem::new(reveal.clone())
+                                        .disabled(!has_path)
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(path) = &reveal_path {
+                                                cx.reveal_path(path);
+                                            }
+                                        }),
+                                )
+                            })
+                    })),
+            )
             .child(
                 Button::new("new-tab")
+                    .flex_none()
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::Plus))
                     .tooltip(tr!("tabs.new"))
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(NewFile), cx)),
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(NewTab), cx)),
             )
     }
 
@@ -1951,6 +2109,7 @@ pub fn open_settings(window: &mut Window, cx: &mut App) {
                 .overflow_y_scrollbar()
                 .child(section(tr!("settings.section.workspace")))
                 .child(language_row(settings.language.clone(), cx))
+                .child(appearance_row(settings.appearance, cx))
                 .child(row(
                     "tabs",
                     tr!("settings.tabs.title"),
@@ -2501,6 +2660,101 @@ fn language_row(language: Option<String>, cx: &App) -> impl IntoElement {
         )
 }
 
+/// The settings row that picks System, Light, or Dark appearance.
+fn appearance_row(appearance: Appearance, cx: &App) -> impl IntoElement {
+    h_flex()
+        .gap_4()
+        .py_2()
+        .justify_between()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(tr!("settings.appearance.title")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr!("settings.appearance.description")),
+                ),
+        )
+        .child(
+            Button::new("appearance-setting")
+                .label(appearance_label(appearance))
+                .small()
+                .outline()
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, _| {
+                    [Appearance::System, Appearance::Light, Appearance::Dark]
+                        .into_iter()
+                        .fold(menu, |menu, option| {
+                            menu.item(
+                                PopupMenuItem::new(appearance_label(option))
+                                    .checked(appearance == option)
+                                    .on_click(move |_, window, cx| {
+                                        window.dispatch_action(Box::new(SetAppearance(option)), cx);
+                                    }),
+                            )
+                        })
+                }),
+        )
+}
+
+fn appearance_label(appearance: Appearance) -> SharedString {
+    match appearance {
+        Appearance::System => tr!("menu.system"),
+        Appearance::Light => tr!("menu.light"),
+        Appearance::Dark => tr!("menu.dark"),
+    }
+}
+
+fn appearance_trigger(appearance: Appearance, is_dark: bool) -> (IconName, SharedString) {
+    if appearance == Appearance::System {
+        (IconName::Monitor, tr!("menu.system"))
+    } else if is_dark {
+        (IconName::Sun, tr!("title.light"))
+    } else {
+        (IconName::Moon, tr!("title.dark"))
+    }
+}
+
+fn reveal_label() -> SharedString {
+    if cfg!(target_os = "macos") {
+        tr!("menu.reveal_finder")
+    } else {
+        tr!("menu.show_in_folder")
+    }
+}
+
+fn should_close_document_instead_of_window(tabs_enabled: bool, document_count: usize) -> bool {
+    tabs_enabled || document_count > 1
+}
+
+fn should_replace_target(
+    placement: Placement,
+    tabs_enabled: bool,
+    active_id: EntityId,
+    target_id: EntityId,
+    active_is_blank: bool,
+    active_revision: u64,
+    target_revision: u64,
+) -> bool {
+    let wants_replace = match placement {
+        Placement::Default => !tabs_enabled,
+        Placement::NewTab => false,
+        Placement::ReplaceActive => true,
+    };
+    wants_replace
+        && active_id == target_id
+        && (active_is_blank || active_revision == target_revision)
+}
+
 /// The settings row that makes Malgel the app for Markdown files.
 fn default_app_row(status: default_app::Status, cx: &App) -> impl IntoElement {
     let is_default = status == default_app::Status::Default;
@@ -2857,6 +3111,7 @@ impl Render for Workspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(Self::new_file))
+            .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::open_recent))
             .on_action(cx.listener(Self::follow_link))
@@ -2874,6 +3129,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::set_layout))
             .on_action(cx.listener(Self::go_to_heading))
+            .on_action(cx.listener(|this, _: &Search, window, cx| {
+                this.with_active(window, cx, |doc, window, cx| doc.find(false, window, cx))
+            }))
+            .on_action(cx.listener(|this, _: &Replace, window, cx| {
+                this.with_active(window, cx, |doc, window, cx| doc.find(true, window, cx))
+            }))
             .on_action(cx.listener(Self::toggle_appearance))
             .on_action(cx.listener(Self::toggle_focus_mode))
             .on_action(cx.listener(Self::open_settings))
@@ -3084,7 +3345,202 @@ mod tests {
         assert_eq!(suggested_file_name(&analysis, "md"), "Q3 PlansGoals.md");
         assert_eq!(
             suggested_file_name(&Analysis::default(), "html"),
-            "Untitled.html"
+            format!("{}.html", tr!("doc.untitled"))
         );
+    }
+
+    #[test]
+    fn close_document_keeps_window_when_multiple_documents_exist() {
+        assert!(!should_close_document_instead_of_window(false, 1));
+        assert!(should_close_document_instead_of_window(true, 1));
+        assert!(should_close_document_instead_of_window(false, 2));
+        assert!(should_close_document_instead_of_window(true, 2));
+    }
+
+    #[gpui_kit::test]
+    fn load_path_replacement_guards_edits_and_other_tabs(cx: &mut gpui_kit::TestAppContext) {
+        let (target_id, other_id) = cx.update(|cx| {
+            let a = cx.new(|_| ()).entity_id();
+            let b = cx.new(|_| ()).entity_id();
+            (a, b)
+        });
+
+        assert!(should_replace_target(
+            Placement::Default,
+            false,
+            target_id,
+            target_id,
+            false,
+            3,
+            3
+        ));
+        assert!(should_replace_target(
+            Placement::ReplaceActive,
+            true,
+            target_id,
+            target_id,
+            false,
+            5,
+            5
+        ));
+        assert!(should_replace_target(
+            Placement::Default,
+            false,
+            target_id,
+            target_id,
+            true,
+            9,
+            5
+        ));
+        assert!(!should_replace_target(
+            Placement::Default,
+            true,
+            target_id,
+            target_id,
+            true,
+            0,
+            0
+        ));
+        assert!(!should_replace_target(
+            Placement::NewTab,
+            false,
+            target_id,
+            target_id,
+            true,
+            0,
+            0
+        ));
+        assert!(!should_replace_target(
+            Placement::Default,
+            false,
+            other_id,
+            target_id,
+            true,
+            0,
+            0
+        ));
+        assert!(!should_replace_target(
+            Placement::Default,
+            false,
+            target_id,
+            target_id,
+            false,
+            4,
+            3
+        ));
+    }
+
+    #[test]
+    fn appearance_trigger_reflects_mode() {
+        let (icon, tooltip) = appearance_trigger(Appearance::System, false);
+        assert_eq!(icon, IconName::Monitor);
+        assert_eq!(tooltip, tr!("menu.system"));
+
+        let (icon, tooltip) = appearance_trigger(Appearance::System, true);
+        assert_eq!(icon, IconName::Monitor);
+        assert_eq!(tooltip, tr!("menu.system"));
+
+        let (icon, tooltip) = appearance_trigger(Appearance::Light, false);
+        assert_eq!(icon, IconName::Moon);
+        assert_eq!(tooltip, tr!("title.dark"));
+
+        let (icon, tooltip) = appearance_trigger(Appearance::Dark, true);
+        assert_eq!(icon, IconName::Sun);
+        assert_eq!(tooltip, tr!("title.light"));
+    }
+
+    #[gpui_kit::test]
+    fn new_tab_adds_document_without_changing_tabs_setting(cx: &mut gpui_kit::TestAppContext) {
+        let (workspace, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        tabs: false,
+                        focus_mode: false,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                let menu_bar = crate::menus::init(cx);
+                Workspace::new(Vec::new(), menu_bar, window, cx)
+            })
+        };
+
+        cx.update(|window, cx| {
+            let initial_count = workspace.read(cx).documents.len();
+            workspace.update(cx, |ws, cx| {
+                ws.new_tab(&NewTab, window, cx);
+            });
+            assert_eq!(workspace.read(cx).documents.len(), initial_count + 1);
+            assert_eq!(workspace.read(cx).active, initial_count);
+            assert!(!AppSettings::get(cx).tabs);
+            assert!(workspace.read(cx).shows_tabs(cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn title_bar_regions_do_not_overlap_at_narrow_width(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{VisualTestContext, size};
+
+        let (workspace, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(crate::settings::Settings::default(), cx);
+            });
+            cx.add_window_view(|window, cx| {
+                let menu_bar = crate::menus::init(cx);
+                Workspace::new(Vec::new(), menu_bar, window, cx)
+            })
+        };
+        let cx: &mut VisualTestContext = cx;
+        cx.update(|window, cx| {
+            let doc = cx.new(|cx| {
+                DocumentView::new(
+                    "Body".to_string(),
+                    Some(PathBuf::from(
+                        "A Very Long Document Name That Must Truncate Cleanly.md",
+                    )),
+                    LineEnding::Lf,
+                    window,
+                    cx,
+                )
+            });
+            workspace.update(cx, |ws, cx| {
+                ws.add_document(doc, true, window, cx);
+            });
+        });
+        for width in [560., 800., 1280.] {
+            cx.update(|window, cx| {
+                window.resize(size(px(width), px(480.)));
+                window.draw(cx).clear(cx);
+            });
+            #[cfg(debug_assertions)]
+            {
+                let title = cx
+                    .debug_bounds("title-bar-title")
+                    .expect("title-bar-title bounds");
+                let buttons = cx
+                    .debug_bounds("title-bar-buttons")
+                    .expect("title-bar-buttons bounds");
+                assert!(
+                    title.right() <= buttons.left(),
+                    "title ({title:?}) overlaps buttons ({buttons:?}) at width {width}"
+                );
+                if !cfg!(target_os = "macos") {
+                    let menus = cx
+                        .debug_bounds("title-bar-menus")
+                        .expect("title-bar-menus bounds");
+                    assert!(
+                        menus.right() <= title.left(),
+                        "menus ({menus:?}) overlaps title ({title:?}) at width {width}"
+                    );
+                }
+            }
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
     }
 }
