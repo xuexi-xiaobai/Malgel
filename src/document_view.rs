@@ -279,7 +279,7 @@ pub struct DocumentView {
     /// tell that it is unchanged between frames.
     markdown_extensions: gpui_kit::component::text::MarkdownExtensions,
     /// Strong roots for the preview extension cycle; dropped with the document.
-    _extension_roots: preview_ext::ExtensionRoots,
+    extension_roots: preview_ext::ExtensionRoots,
     /// What the preview's nested views (alerts, HTML sections) need to know
     /// about the document.
     preview_env: Arc<crate::html_block::PreviewEnv>,
@@ -477,7 +477,7 @@ impl DocumentView {
         let mut this = Self {
             editor,
             markdown_extensions,
-            _extension_roots: extension_roots,
+            extension_roots,
             preview_env,
             live_editor,
             live_editable: None,
@@ -913,6 +913,24 @@ impl DocumentView {
 
     pub fn name(&self) -> String {
         display_name(self.path.as_ref())
+    }
+
+    /// Release extension cycle roots and retained find snapshots before the
+    /// document is dropped.
+    pub fn release_caches(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        self.extension_roots.release_caches(window, cx);
+        if let Some(find) = self.preview_find.as_mut() {
+            if !find.open {
+                find.close();
+            } else {
+                find.last_rendered = None;
+                find.last_source = None;
+                find.last_colors = None;
+                find.snippet = None;
+                find.state.clear_snapshot();
+            }
+        }
+        crate::typst_world::mem_log(format_args!("[doc_release] name={}", self.name()));
     }
 
     pub fn dir(&self) -> Option<PathBuf> {
@@ -6103,6 +6121,10 @@ mod tests {
             let find = d.preview_find.as_ref().unwrap();
             assert!(!find.open);
             assert!(find.last_rendered.is_none());
+            assert!(find.last_source.is_none());
+            assert!(!find.state.has_text());
+            assert_eq!(find.state.len(), 0);
+            assert_eq!(find.state.query(), "alpha");
             assert_eq!(d.source().as_ref(), md);
             assert!(!d.is_dirty());
         });

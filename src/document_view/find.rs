@@ -132,7 +132,6 @@ impl FindState {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn clear_snapshot(&mut self) {
         self.has_text = false;
         let mut matcher = SearchMatcher::new();
@@ -297,6 +296,7 @@ impl PreviewFind {
         self.last_source = None;
         self.last_colors = None;
         self.snippet = None;
+        self.state.clear_snapshot();
     }
 
     pub(super) fn render(&self, cx: &mut Context<DocumentView>) -> AnyElement {
@@ -501,6 +501,8 @@ mod tests {
         state.clear_snapshot();
         assert!(!state.has_text());
         assert_eq!(state.len(), 0);
+        assert!(state.matched_ranges().is_empty());
+        assert_eq!(state.query(), "needle");
     }
 
     #[test]

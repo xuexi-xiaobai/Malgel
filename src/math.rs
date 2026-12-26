@@ -567,6 +567,37 @@ fn layout(tex: &str, style: MathStyle, font_size: f32, color: &str) -> Result<Pa
     typeset(&equation(&to_typst(tex)?, style), font_size, color)
 }
 
+fn needs_full_system_fonts(body: &str) -> bool {
+    body.chars().any(|ch| {
+        !matches!(
+            ch,
+            '\u{0000}'..='\u{024F}' // ASCII + Latin-1 Supplement + Latin Extended
+                | '\u{0370}'..='\u{03FF}' // Greek and Coptic
+                | '\u{2000}'..='\u{206F}' // General Punctuation
+                | '\u{2100}'..='\u{27FF}' // Letterlike, Arrows, Math, Misc Tech, Geometric, Dingbats, Supp Math
+                | '\u{2900}'..='\u{2BFF}' // Supplemental Arrows-B, Math Operators, Misc Symbols
+                | '\u{3000}'..='\u{303F}' // CJK Symbols and Punctuation
+                | '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
+                | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+                | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+                | '\u{FE00}'..='\u{FE0F}' // Variation Selectors
+                | '\u{FF00}'..='\u{FFEF}' // Halfwidth and Fullwidth Forms
+                | '\u{1D400}'..='\u{1D7FF}' // Mathematical Alphanumeric Symbols
+                | '\u{1F300}'..='\u{1FAFF}' // Emoji
+        )
+    })
+}
+
+fn select_font_set(body: &str) -> &'static typst_world::FontSet {
+    if body.is_ascii() {
+        &typst_world::BUNDLED_FONTS
+    } else if !needs_full_system_fonts(body) {
+        &typst_world::PREVIEW_FONTS
+    } else {
+        &typst_world::DOCUMENT_FONTS
+    }
+}
+
 fn typeset(body: &str, font_size: f32, color: &str) -> Result<Page, String> {
     let source = format!(
         "#set page(width: auto, height: auto, margin: 0pt, fill: none)\n\
@@ -575,11 +606,7 @@ fn typeset(body: &str, font_size: f32, color: &str) -> Result<Page, String> {
          {body}\n"
     );
 
-    let fonts = if body.is_ascii() {
-        &typst_world::BUNDLED_FONTS
-    } else {
-        &typst_world::DOCUMENT_FONTS
-    };
+    let fonts = select_font_set(body);
     let document = typst_world::compile(source, VirtualFiles::new(), fonts)
         .map_err(|error| format!("Couldn’t typeset the formula: {error}."))?;
     document
@@ -953,5 +980,47 @@ mod tests {
             preprocess_latex(r"\text{\left\lbrack \begin{gathered}}")
                 == r"\text{\left\lbrack \begin{gathered}}"
         );
+    }
+
+    #[test]
+    fn classifies_font_set_needs_for_math() {
+        for preview_ok in [
+            r"x^2 + y_1",
+            r"\sum_{i=1}^n \frac{1}{i^2}",
+            "∀x ∈ ℝ, ∑ α_i ≥ β_j → ∞, ′ — – … · × ÷ ± ⟨x, y⟩ ‖v‖ ℕ ≠ ≤",
+            r#"\text{"总成本"} = C_0，。、（一般群体）"#,
+            r#"\text{"ok 👍 🎉"}"#,
+        ] {
+            assert!(
+                !needs_full_system_fonts(preview_ok),
+                "unexpectedly required DOCUMENT_FONTS for {preview_ok:?}"
+            );
+        }
+
+        for rare_script in [
+            "\u{0627}", // Arabic
+            "\u{05D0}", // Hebrew
+            "\u{AC00}", // Hangul
+            "\u{3042}", // Hiragana
+            "\u{0905}", // Devanagari
+        ] {
+            assert!(
+                needs_full_system_fonts(rare_script),
+                "expected DOCUMENT_FONTS for {rare_script:?}"
+            );
+        }
+
+        assert!(std::ptr::eq(
+            select_font_set("x^2 + 1"),
+            &*typst_world::BUNDLED_FONTS
+        ));
+        let chinese_tex = r"\text{总成本} = C_0";
+        let chinese_body = equation(&to_typst(chinese_tex).unwrap(), MathStyle::Inline);
+        assert!(std::ptr::eq(
+            select_font_set(&chinese_body),
+            &*typst_world::PREVIEW_FONTS
+        ));
+        let rendered = render(chinese_tex, MathStyle::Inline, 16., "#000000ff").unwrap();
+        assert!(rendered.svg.starts_with("<svg"));
     }
 }

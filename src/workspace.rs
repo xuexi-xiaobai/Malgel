@@ -368,6 +368,7 @@ impl Workspace {
         doc.update(cx, |doc, _| doc.discard_recovery());
         self.document_subscriptions
             .retain(|(subscribed, _)| *subscribed != id);
+        doc.update(cx, |doc, cx| doc.release_caches(Some(&mut *window), cx));
         if self.documents.is_empty() {
             let doc =
                 cx.new(|cx| DocumentView::new(String::new(), None, LineEnding::Lf, window, cx));
@@ -396,6 +397,7 @@ impl Workspace {
             removed.update(cx, |doc, _| doc.discard_recovery());
             self.document_subscriptions
                 .retain(|(subscribed, _)| *subscribed != old);
+            removed.update(cx, |doc, cx| doc.release_caches(Some(&mut *window), cx));
         }
         self.activate(position, window, cx);
     }
@@ -3553,6 +3555,71 @@ mod tests {
             assert_eq!(workspace.read(cx).active, initial_count);
             assert!(!AppSettings::get(cx).tabs);
             assert!(workspace.read(cx).shows_tabs(cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remove_and_replace_document_release_caches_cleanly(cx: &mut gpui_kit::TestAppContext) {
+        let (workspace, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        tabs: true,
+                        focus_mode: false,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                let menu_bar = crate::menus::init(cx);
+                Workspace::new(Vec::new(), menu_bar, window, cx)
+            })
+        };
+
+        cx.update(|window, cx| {
+            let initial_count = workspace.read(cx).documents.len();
+            let added = cx.new(|cx| {
+                DocumentView::new(
+                    "# Second\n\nBody".to_string(),
+                    None,
+                    LineEnding::Lf,
+                    window,
+                    cx,
+                )
+            });
+            let added_id = added.entity_id();
+            workspace.update(cx, |ws, cx| {
+                ws.add_document(added, true, window, cx);
+            });
+            assert_eq!(workspace.read(cx).documents.len(), initial_count + 1);
+
+            let replacement = cx.new(|cx| {
+                DocumentView::new(
+                    "# Replacement".to_string(),
+                    None,
+                    LineEnding::Lf,
+                    window,
+                    cx,
+                )
+            });
+            let replacement_id = replacement.entity_id();
+            workspace.update(cx, |ws, cx| {
+                ws.replace_active(replacement, window, cx);
+            });
+            assert_eq!(workspace.read(cx).documents.len(), initial_count + 1);
+            assert_eq!(
+                workspace.read(cx).active_document().entity_id(),
+                replacement_id
+            );
+            assert!(workspace.read(cx).document_index(added_id).is_none());
+
+            workspace.update(cx, |ws, cx| {
+                ws.remove_document(replacement_id, window, cx);
+            });
+            assert_eq!(workspace.read(cx).documents.len(), initial_count);
+            assert!(workspace.read(cx).document_index(replacement_id).is_none());
         });
     }
 

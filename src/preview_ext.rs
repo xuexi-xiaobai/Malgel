@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, LazyLock, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -13,10 +13,11 @@ use std::{
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{
-    AnyElement, App, FontWeight, HitboxBehavior, Hsla, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement as _, Pixels, Rgba,
-    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, WeakEntity, Window,
+    AnyElement, App, FontWeight, HitboxBehavior, Hsla, Image, ImageFormat, ImageSource,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
+    ParentElement as _, Pixels, RenderImage, Rgba, ScrollDelta, ScrollEvent, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, WeakEntity,
+    Window,
     base::{InteractiveElementExt as _, TextViewState},
     canvas,
     component::{
@@ -45,15 +46,61 @@ use crate::{
     themes::AppSettings,
 };
 
-/// Keeps the shared `OnceLock<MarkdownExtensions>` roots alive for the
-/// lifetime of a document view while plugins hold only `Weak` references to
-/// them, breaking self-referential `Arc` cycles.
-pub struct ExtensionRoots(#[allow(dead_code)] Vec<Arc<OnceLock<MarkdownExtensions>>>);
+/// Keeps the shared `OnceLock<MarkdownExtensions>` roots and preview cache
+/// handles alive for the lifetime of a document view while plugins hold only
+/// `Weak` references to the extension roots, breaking self-referential `Arc`
+/// cycles.
+pub struct ExtensionRoots {
+    #[allow(dead_code)]
+    roots: Vec<Arc<OnceLock<MarkdownExtensions>>>,
+    math_cache: MathCache,
+    diagram_cache: DiagramCache,
+}
+
+impl ExtensionRoots {
+    /// Explicitly drain cached math formulas and Mermaid diagrams, clear
+    /// pending render queues, flush pending CPU/GPU asset releases, and evict
+    /// Typst's global memoization cache.
+    pub fn release_caches(&self, mut window: Option<&mut Window>, cx: &mut App) {
+        let math_stats = self.math_cache.release(window.as_deref_mut(), cx);
+        let diagram_stats = self.diagram_cache.release(window.as_deref_mut(), cx);
+        let asset_stats = flush_pending_releases(window, cx);
+        crate::typst_world::mem_log(format_args!(
+            "[mem] release_caches math(drained={} svg={}B decoded={}B hits={} misses={} evict={}) diagram(drained={} svg={}B decoded={}B hits={} misses={} evict={}) assets(active={} pending={} removed={} deferred={} retries={})",
+            math_stats.drained,
+            math_stats.svg_bytes,
+            math_stats.decoded_bytes,
+            math_stats.hits,
+            math_stats.misses,
+            math_stats.evictions,
+            diagram_stats.drained,
+            diagram_stats.svg_bytes,
+            diagram_stats.decoded_bytes,
+            diagram_stats.hits,
+            diagram_stats.misses,
+            diagram_stats.evictions,
+            asset_stats.active,
+            asset_stats.pending,
+            asset_stats.removed,
+            asset_stats.deferred,
+            asset_stats.retries,
+        ));
+        crate::typst_world::evict_all();
+    }
+}
 
 #[cfg(test)]
 impl ExtensionRoots {
+    fn from_roots(roots: Vec<Arc<OnceLock<MarkdownExtensions>>>) -> Self {
+        Self {
+            roots,
+            math_cache: MathCache::detached(),
+            diagram_cache: DiagramCache::detached(),
+        }
+    }
+
     fn downgrade_all(&self) -> Vec<Weak<OnceLock<MarkdownExtensions>>> {
-        self.0.iter().map(Arc::downgrade).collect()
+        self.roots.iter().map(Arc::downgrade).collect()
     }
 }
 
@@ -141,7 +188,11 @@ pub fn markdown_extensions(
             env: env.clone(),
         }),
     );
-    let roots = ExtensionRoots(vec![full, segment_extensions, nested]);
+    let roots = ExtensionRoots {
+        roots: vec![full, segment_extensions, nested],
+        math_cache: cache.clone(),
+        diagram_cache: diagrams,
+    };
     (extensions, cache, roots)
 }
 
@@ -327,16 +378,360 @@ fn formula_node_named(name: &str, tex: &str, style: MathStyle, source: &str) -> 
 
 /// Coalesce bursts of completed background renders into one inline relayout.
 const INVALIDATE_COALESCE_WINDOW: Duration = Duration::from_millis(16);
+/// Retry interval when an evicted image is still held by the current frame.
+const PENDING_RELEASE_RETRY_DELAY: Duration = Duration::from_millis(32);
+/// Upper bound on automatic retries before stopping the timer (the item is
+/// still dropped harmlessly if another owner genuinely retained it).
+const MAX_PENDING_RELEASE_ATTEMPTS: u32 = 20;
+
+/// GPUI SVG rasterization constants verified against
+/// `gpui-pre-0.3.10/src/svg_renderer.rs` (`SMOOTH_SVG_SCALE_FACTOR = 2.0`,
+/// `rasterize_tree::MAX_SIZE = 8192.0`, BGRA 4 bytes/px).
+const GPUI_SVG_SMOOTH_SCALE: f32 = 2.0;
+const GPUI_SVG_MAX_PIXMAP_DIM: f32 = 8192.0;
+/// Cap the displayed box of an absurdly large single formula so one bad SVG
+/// cannot blow up layout or atlas budgeting.
+const MATH_SINGLE_MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Estimate GPUI's decoded BGRA buffer size in bytes for an SVG with logical
+/// size `(width, height)`. Matches `SvgRenderer::render_parsed` (`2×` smooth
+/// scale, `MAX_SIZE = 8192px` clamp, 4 bytes/px BGRA -> `16 * w * h` when
+/// unclamped).
+pub(crate) fn estimate_decoded_bytes(width: f32, height: f32) -> usize {
+    if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
+        return 0;
+    }
+    let raw_w = width * GPUI_SVG_SMOOTH_SCALE;
+    let raw_h = height * GPUI_SVG_SMOOTH_SCALE;
+    let scale = (GPUI_SVG_MAX_PIXMAP_DIM / raw_w)
+        .min(GPUI_SVG_MAX_PIXMAP_DIM / raw_h)
+        .min(1.0);
+    let px_w = (raw_w * scale).ceil().max(0.) as usize;
+    let px_h = (raw_h * scale).ceil().max(0.) as usize;
+    px_w.saturating_mul(px_h).saturating_mul(4)
+}
+
+/// Clamp a formula's display box proportionally if its estimated decoded BGRA
+/// footprint exceeds `MATH_SINGLE_MAX_DECODED_BYTES`.
+fn clamp_math_box(width: f32, height: f32, baseline: f32) -> (f32, f32, f32) {
+    let decoded = estimate_decoded_bytes(width, height);
+    if decoded <= MATH_SINGLE_MAX_DECODED_BYTES || decoded == 0 {
+        return (width, height, baseline.clamp(0., height));
+    }
+    let scale = (MATH_SINGLE_MAX_DECODED_BYTES as f32 / decoded as f32)
+        .sqrt()
+        .clamp(0.01, 1.0);
+    let w = (width * scale).floor().max(1.);
+    let h = (height * scale).floor().max(1.);
+    (w, h, (baseline * scale).clamp(0., h))
+}
 
 enum CacheEntry<T> {
     Pending,
-    Ready { value: Arc<T>, bytes: usize },
+    Ready {
+        value: Arc<T>,
+        bytes: usize,
+        decoded_bytes: usize,
+    },
     Failed(SharedString),
 }
 
 struct CacheSlot<T> {
     entry: CacheEntry<T>,
     last_used: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CacheReleaseStats {
+    drained: usize,
+    svg_bytes: usize,
+    decoded_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct AssetTrackerStats {
+    active: usize,
+    pending: usize,
+    removed: usize,
+    deferred: usize,
+    retries: usize,
+}
+
+struct TrackedAsset {
+    refs: usize,
+    render_image: Option<Weak<RenderImage>>,
+}
+
+struct PendingAssetRelease {
+    id: u64,
+    image: Arc<Image>,
+    render_image: Option<Weak<RenderImage>>,
+    attempts: u32,
+}
+
+struct ReadyRelease {
+    image: Arc<Image>,
+    render_image: Option<Weak<RenderImage>>,
+}
+
+/// Global cross-document asset refcount tracker keyed by `Image::id()`
+/// (content hash), matching `App::loading_assets`'s `Hash for Image` key in
+/// `gpui-pre-0.3.10/src/platform.rs`.
+///
+/// Lock ordering rule: never hold this mutex together with `MathCacheState` or
+/// `DiagramCacheState`, and never call `cx`/`window` methods while holding it.
+#[derive(Default)]
+struct AssetTracker {
+    entries: HashMap<u64, TrackedAsset>,
+    pending: Vec<PendingAssetRelease>,
+    total_removed: usize,
+    total_deferred: usize,
+    total_retries: usize,
+}
+
+impl AssetTracker {
+    fn retain(&mut self, id: u64) {
+        let mut restored_render = None;
+        let mut ix = 0;
+        while ix < self.pending.len() {
+            if self.pending[ix].id == id {
+                let pending = self.pending.swap_remove(ix);
+                if restored_render.is_none() {
+                    restored_render = pending.render_image;
+                }
+            } else {
+                ix += 1;
+            }
+        }
+        let entry = self.entries.entry(id).or_insert(TrackedAsset {
+            refs: 0,
+            render_image: None,
+        });
+        entry.refs = entry.refs.saturating_add(1);
+        if entry.render_image.is_none() {
+            entry.render_image = restored_render;
+        }
+    }
+
+    fn record_render_image(&mut self, id: u64, rendered: &Arc<RenderImage>) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            let same = entry
+                .render_image
+                .as_ref()
+                .is_some_and(|weak| weak.as_ptr() == Arc::as_ptr(rendered));
+            if !same {
+                entry.render_image = Some(Arc::downgrade(rendered));
+            }
+        }
+    }
+
+    fn decrement_if_zero(&mut self, id: u64) -> Option<Option<Weak<RenderImage>>> {
+        let entry = self.entries.get_mut(&id)?;
+        if entry.refs > 1 {
+            entry.refs -= 1;
+            return None;
+        }
+        let removed = self.entries.remove(&id)?;
+        Some(removed.render_image)
+    }
+
+    fn defer_release(
+        &mut self,
+        id: u64,
+        image: Arc<Image>,
+        render_image: Option<Weak<RenderImage>>,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            // Another cache re-retained the same content hash before we could
+            // queue this release; keep its live entry intact.
+            if entry.render_image.is_none() {
+                entry.render_image = render_image;
+            }
+            return;
+        }
+        self.pending.push(PendingAssetRelease {
+            id,
+            image,
+            render_image,
+            attempts: 0,
+        });
+        self.total_deferred += 1;
+    }
+
+    fn mark_removed(&mut self, count: usize) {
+        self.total_removed += count;
+    }
+
+    fn drain_ready_pending(&mut self) -> (Vec<ReadyRelease>, bool) {
+        let pending = std::mem::take(&mut self.pending);
+        let mut ready = Vec::new();
+        let mut still_pending = Vec::new();
+        if !pending.is_empty() {
+            self.total_retries += pending.len();
+        }
+        for mut item in pending {
+            if let Some(entry) = self.entries.get_mut(&item.id) {
+                if entry.render_image.is_none() {
+                    entry.render_image = item.render_image;
+                }
+                continue;
+            }
+            if Arc::strong_count(&item.image) == 1 {
+                ready.push(ReadyRelease {
+                    image: item.image,
+                    render_image: item.render_image,
+                });
+            } else {
+                item.attempts = item.attempts.saturating_add(1);
+                if item.attempts < MAX_PENDING_RELEASE_ATTEMPTS {
+                    still_pending.push(item);
+                }
+            }
+        }
+        self.total_removed += ready.len();
+        let has_more = !still_pending.is_empty();
+        self.pending = still_pending;
+        (ready, has_more)
+    }
+
+    fn stats(&self) -> AssetTrackerStats {
+        AssetTrackerStats {
+            active: self.entries.len(),
+            pending: self.pending.len(),
+            removed: self.total_removed,
+            deferred: self.total_deferred,
+            retries: self.total_retries,
+        }
+    }
+}
+
+static ASSET_TRACKER: LazyLock<Mutex<AssetTracker>> =
+    LazyLock::new(|| Mutex::new(AssetTracker::default()));
+static PENDING_RETRY_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+fn retain_asset(id: u64) {
+    ASSET_TRACKER
+        .lock()
+        .expect("asset tracker poisoned")
+        .retain(id);
+}
+
+fn record_render_image(id: u64, rendered: &Arc<RenderImage>) {
+    ASSET_TRACKER
+        .lock()
+        .expect("asset tracker poisoned")
+        .record_render_image(id, rendered);
+}
+
+/// Remove an image from GPUI's CPU `loading_assets` cache and, if a
+/// `Weak<RenderImage>` was previously observed during paint, evict all frames
+/// from every window's GPU sprite atlas via `cx.drop_image`.
+fn remove_asset_and_atlas(
+    image: Arc<Image>,
+    render_image: Option<Weak<RenderImage>>,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    // Upgrade before `remove_asset` drops `CachedLoad`'s strong reference.
+    let rendered = render_image.and_then(|weak| weak.upgrade());
+    image.remove_asset(cx);
+    if let Some(rendered) = rendered {
+        cx.drop_image(rendered, window);
+    }
+}
+
+fn schedule_pending_release_retry(cx: &mut App) {
+    if PENDING_RETRY_SCHEDULED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(PENDING_RELEASE_RETRY_DELAY)
+            .await;
+        PENDING_RETRY_SCHEDULED.store(false, Ordering::Release);
+        cx.update(|cx| {
+            _ = flush_pending_releases(None, cx);
+        });
+    })
+    .detach();
+}
+
+/// Attempt to release any previously deferred image assets whose external
+/// `Arc<Image>` / `Arc<T>` clones have now dropped.
+fn flush_pending_releases(mut window: Option<&mut Window>, cx: &mut App) -> AssetTrackerStats {
+    let (ready, has_more, stats) = {
+        let mut tracker = ASSET_TRACKER.lock().expect("asset tracker poisoned");
+        let (ready, has_more) = tracker.drain_ready_pending();
+        (ready, has_more, tracker.stats())
+    };
+    for item in ready {
+        remove_asset_and_atlas(item.image, item.render_image, window.as_deref_mut(), cx);
+    }
+    if has_more {
+        schedule_pending_release_retry(cx);
+    }
+    stats
+}
+
+/// Decrement global refcounts for evicted/drained prepared entries. Entries
+/// whose global refcount reaches `0` are removed immediately when unique, or
+/// queued in `ASSET_TRACKER.pending` for a retry after the current frame.
+fn release_prepared_assets<T>(
+    items: Vec<Arc<T>>,
+    image_of: impl Fn(&T) -> &Arc<Image>,
+    mut window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    let mut ready = Vec::new();
+    let mut deferred = false;
+    {
+        let mut tracker = ASSET_TRACKER.lock().expect("asset tracker poisoned");
+        for item in items {
+            let id = image_of(&item).id();
+            let Some(render_image) = tracker.decrement_if_zero(id) else {
+                continue;
+            };
+            let image = image_of(&item).clone();
+            drop(item);
+            if Arc::strong_count(&image) == 1 {
+                ready.push(ReadyRelease {
+                    image,
+                    render_image,
+                });
+            } else {
+                tracker.defer_release(id, image, render_image);
+                deferred = true;
+            }
+        }
+        tracker.mark_removed(ready.len());
+    }
+    for item in ready {
+        remove_asset_and_atlas(item.image, item.render_image, window.as_deref_mut(), cx);
+    }
+    let stats = flush_pending_releases(window, cx);
+    if deferred && stats.pending > 0 {
+        schedule_pending_release_retry(cx);
+    }
+}
+
+/// Build an `img(...)` backed by `ImageSource::Custom` that calls GPUI's
+/// standard lazy `Image::use_render_image` (same `AssetLogger<ImageDecoder>`
+/// cache, no eager decode, no `fetch_asset`), while recording a
+/// `Weak<RenderImage>` so eviction at refcount 0 can also call
+/// `cx.drop_image`.
+fn tracked_image_element(image: &Arc<Image>) -> gpui_kit::Img {
+    let image = image.clone();
+    img(ImageSource::Custom(Arc::new(move |window, cx| {
+        let rendered = image.clone().use_render_image(window, cx)?;
+        record_render_image(image.id(), &rendered);
+        Some(Ok(rendered))
+    })))
 }
 
 fn hash_value<T: Hash>(value: &T) -> u64 {
@@ -366,25 +761,6 @@ fn schedule_preview_invalidate(
         _ = preview.update(cx, |preview, cx| preview.invalidate_inline_layout(cx));
     })
     .detach();
-}
-
-/// Remove an evicted image from GPUI's asset cache when nothing else holds
-/// either the prepared wrapper or the underlying `Arc<Image>`.
-fn remove_unique_image_asset<T>(
-    entry: Arc<T>,
-    image_of: impl FnOnce(&T) -> &Arc<Image>,
-    cx: &mut App,
-) {
-    if Arc::strong_count(&entry) != 1 {
-        return;
-    }
-    let image = image_of(&entry);
-    if Arc::strong_count(image) != 1 {
-        return;
-    }
-    let image = image.clone();
-    drop(entry);
-    image.remove_asset(cx);
 }
 
 /// A rendered formula ready to paint.
@@ -428,20 +804,30 @@ struct MathLru<T> {
     buckets: HashMap<u64, Vec<(MathKey, CacheSlot<T>)>>,
     total_entries: usize,
     total_bytes: usize,
+    total_decoded_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
     clock: u64,
     max_entries: usize,
     max_bytes: usize,
+    max_decoded_bytes: usize,
 }
 
 impl<T> MathLru<T> {
-    fn new(max_entries: usize, max_bytes: usize) -> Self {
+    fn new(max_entries: usize, max_bytes: usize, max_decoded_bytes: usize) -> Self {
         Self {
             buckets: HashMap::new(),
             total_entries: 0,
             total_bytes: 0,
+            total_decoded_bytes: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
             clock: 0,
             max_entries,
             max_bytes,
+            max_decoded_bytes,
         }
     }
 
@@ -459,25 +845,42 @@ impl<T> MathLru<T> {
     ) -> Option<&CacheEntry<T>> {
         let hash = MathKey::hash_parts(tex, style, font_size_bits, rgba);
         let next_tick = self.clock + 1;
-        let bucket = self.buckets.get_mut(&hash)?;
-        let (_, slot) = bucket
+        let Some(bucket) = self.buckets.get_mut(&hash) else {
+            self.misses += 1;
+            return None;
+        };
+        let Some((_, slot)) = bucket
             .iter_mut()
-            .find(|(key, _)| key.matches(tex, style, font_size_bits, rgba))?;
+            .find(|(key, _)| key.matches(tex, style, font_size_bits, rgba))
+        else {
+            self.misses += 1;
+            return None;
+        };
         self.clock = next_tick;
         slot.last_used = next_tick;
+        if matches!(slot.entry, CacheEntry::Ready { .. }) {
+            self.hits += 1;
+        }
         Some(&slot.entry)
     }
 
     fn insert_pending(&mut self, key: MathKey) -> Vec<Arc<T>> {
         let hash = MathKey::hash_parts(&key.tex, key.style, key.font_size_bits, key.rgba);
-        let evicted = self.evict(self.max_entries.saturating_sub(1), None, None);
+        let mut evicted = self.evict(self.max_entries.saturating_sub(1), None, None, None);
         let tick = self.next_tick();
         let bucket = self.buckets.entry(hash).or_default();
         if let Some((_, slot)) = bucket.iter_mut().find(|(existing, _)| existing == &key) {
-            if let CacheEntry::Ready { bytes, .. } = slot.entry {
+            let old = std::mem::replace(&mut slot.entry, CacheEntry::Pending);
+            if let CacheEntry::Ready {
+                value,
+                bytes,
+                decoded_bytes,
+            } = old
+            {
                 self.total_bytes = self.total_bytes.saturating_sub(bytes);
+                self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(decoded_bytes);
+                evicted.push(value);
             }
-            slot.entry = CacheEntry::Pending;
             slot.last_used = tick;
         } else {
             bucket.push((
@@ -494,17 +897,29 @@ impl<T> MathLru<T> {
 
     fn complete(&mut self, key: &MathKey, entry: CacheEntry<T>) -> Vec<Arc<T>> {
         let hash = MathKey::hash_parts(&key.tex, key.style, key.font_size_bits, key.rgba);
-        let new_bytes = match &entry {
-            CacheEntry::Ready { bytes, .. } => *bytes,
-            CacheEntry::Pending | CacheEntry::Failed(_) => 0,
+        let (new_bytes, new_decoded) = match &entry {
+            CacheEntry::Ready {
+                bytes,
+                decoded_bytes,
+                ..
+            } => (*bytes, *decoded_bytes),
+            CacheEntry::Pending | CacheEntry::Failed(_) => (0, 0),
         };
+        let mut evicted = Vec::new();
         let tick = self.next_tick();
         let bucket = self.buckets.entry(hash).or_default();
         if let Some((_, slot)) = bucket.iter_mut().find(|(existing, _)| existing == key) {
-            if let CacheEntry::Ready { bytes, .. } = slot.entry {
+            let old = std::mem::replace(&mut slot.entry, entry);
+            if let CacheEntry::Ready {
+                value,
+                bytes,
+                decoded_bytes,
+            } = old
+            {
                 self.total_bytes = self.total_bytes.saturating_sub(bytes);
+                self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(decoded_bytes);
+                evicted.push(value);
             }
-            slot.entry = entry;
             slot.last_used = tick;
         } else {
             bucket.push((
@@ -517,10 +932,19 @@ impl<T> MathLru<T> {
             self.total_entries += 1;
         }
         self.total_bytes += new_bytes;
-        self.evict(self.max_entries, Some(self.max_bytes), Some((hash, key)))
+        self.total_decoded_bytes += new_decoded;
+        evicted.extend(self.evict(
+            self.max_entries,
+            Some(self.max_bytes),
+            Some(self.max_decoded_bytes),
+            Some((hash, key)),
+        ));
+        evicted
     }
 
-    fn drain_ready(&mut self) -> Vec<Arc<T>> {
+    fn drain_ready(&mut self) -> (Vec<Arc<T>>, CacheReleaseStats) {
+        let svg_bytes = self.total_bytes;
+        let decoded_bytes = self.total_decoded_bytes;
         let mut drained = Vec::new();
         for (_, bucket) in self.buckets.drain() {
             for (_, slot) in bucket {
@@ -531,18 +955,29 @@ impl<T> MathLru<T> {
         }
         self.total_entries = 0;
         self.total_bytes = 0;
-        drained
+        self.total_decoded_bytes = 0;
+        let stats = CacheReleaseStats {
+            drained: drained.len(),
+            svg_bytes,
+            decoded_bytes,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+        };
+        (drained, stats)
     }
 
     fn evict(
         &mut self,
         max_entries: usize,
         max_bytes: Option<usize>,
+        max_decoded_bytes: Option<usize>,
         keep: Option<(u64, &MathKey)>,
     ) -> Vec<Arc<T>> {
         let mut evicted = Vec::new();
         while self.total_entries > max_entries
             || max_bytes.is_some_and(|limit| self.total_bytes > limit)
+            || max_decoded_bytes.is_some_and(|limit| self.total_decoded_bytes > limit)
         {
             let mut victim: Option<(u64, usize, u64)> = None;
             for (&hash, bucket) in &self.buckets {
@@ -568,8 +1003,16 @@ impl<T> MathLru<T> {
                     .expect("eviction bucket must exist");
                 let (_, slot) = bucket.swap_remove(ix);
                 self.total_entries = self.total_entries.saturating_sub(1);
-                if let CacheEntry::Ready { value, bytes } = slot.entry {
+                if let CacheEntry::Ready {
+                    value,
+                    bytes,
+                    decoded_bytes,
+                } = slot.entry
+                {
                     self.total_bytes = self.total_bytes.saturating_sub(bytes);
+                    self.total_decoded_bytes =
+                        self.total_decoded_bytes.saturating_sub(decoded_bytes);
+                    self.evictions += 1;
                     evicted.push(value);
                 }
                 bucket.is_empty()
@@ -590,12 +1033,18 @@ impl<T> MathLru<T> {
     fn bytes(&self) -> usize {
         self.total_bytes
     }
+
+    #[cfg(test)]
+    fn decoded_bytes(&self) -> usize {
+        self.total_decoded_bytes
+    }
 }
 
 struct MathCacheState {
     lru: MathLru<PreparedMath>,
     in_flight: usize,
     queue: VecDeque<MathKey>,
+    generation: u64,
 }
 
 /// Formulas rendered for the preview, keyed by source, style, size and
@@ -614,9 +1063,11 @@ pub(crate) const INLINE_MATH_SCALE: f32 = 1.15;
 /// Display formulas are set a little larger again, as in print.
 pub(crate) const DISPLAY_MATH_SCALE: f32 = 1.3;
 
-/// Max cached formulas and encoded SVG byte budget before LRU eviction.
+/// Max cached formulas, encoded SVG byte budget, and estimated decoded BGRA
+/// byte budget before LRU eviction.
 const MATH_CACHE_LIMIT: usize = 512;
 const MATH_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const MATH_CACHE_MAX_DECODED_BYTES: usize = 24 * 1024 * 1024;
 /// Maximum concurrent background formula renders.
 const MATH_MAX_CONCURRENT: usize = 4;
 
@@ -630,20 +1081,54 @@ impl MathCache {
     fn new(preview: &gpui_kit::Entity<TextViewState>) -> Self {
         Self {
             state: Arc::new(Mutex::new(MathCacheState {
-                lru: MathLru::new(MATH_CACHE_LIMIT, MATH_CACHE_MAX_BYTES),
+                lru: MathLru::new(
+                    MATH_CACHE_LIMIT,
+                    MATH_CACHE_MAX_BYTES,
+                    MATH_CACHE_MAX_DECODED_BYTES,
+                ),
                 in_flight: 0,
                 queue: VecDeque::new(),
+                generation: 0,
             })),
             preview: preview.downgrade(),
             invalidate_scheduled: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    #[cfg(test)]
+    fn detached() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MathCacheState {
+                lru: MathLru::new(
+                    MATH_CACHE_LIMIT,
+                    MATH_CACHE_MAX_BYTES,
+                    MATH_CACHE_MAX_DECODED_BYTES,
+                ),
+                in_flight: 0,
+                queue: VecDeque::new(),
+                generation: 0,
+            })),
+            preview: WeakEntity::new_invalid(),
+            invalidate_scheduled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn release(&self, window: Option<&mut Window>, cx: &mut App) -> CacheReleaseStats {
+        let (drained, stats) = {
+            let mut state = self.state.lock().expect("math cache poisoned");
+            state.generation = state.generation.wrapping_add(1);
+            state.queue.clear();
+            state.lru.drain_ready()
+        };
+        release_prepared_assets(drained, |math| &math.image, window, cx);
+        stats
+    }
+
     /// The prepared formula, starting or queueing its rendering when it is new.
     fn get(&self, formula: &Formula, font_size: f32, color: Hsla, cx: &mut App) -> Lookup {
         let rgba = u32::from(Rgba::from(color));
         let font_size_bits = font_size.to_bits();
-        let (job, evicted) = {
+        let (job, generation, evicted) = {
             let mut state = self.state.lock().expect("math cache poisoned");
             match state
                 .lru
@@ -668,18 +1153,16 @@ impl MathCache {
                 state.queue.push_back(key);
                 None
             };
-            (job, evicted)
+            (job, state.generation, evicted)
         };
-        for math in evicted {
-            remove_unique_image_asset(math, |math| &math.image, cx);
-        }
+        release_prepared_assets(evicted, |math| &math.image, None, cx);
         if let Some(job) = job {
-            self.spawn_render(job, cx);
+            self.spawn_render(job, generation, cx);
         }
         Lookup::Waiting
     }
 
-    fn spawn_render(&self, key: MathKey, cx: &mut App) {
+    fn spawn_render(&self, key: MathKey, generation: u64, cx: &mut App) {
         let color = format!("#{:08x}", key.rgba);
         let font_size = f32::from_bits(key.font_size_bits);
         let tex = key.tex.clone();
@@ -695,44 +1178,79 @@ impl MathCache {
                     // formula is never clipped and its baseline, which sits
                     // at the very bottom of formulas without descenders,
                     // stays inside the box the inline layout validates.
-                    let height = svg.height.ceil();
+                    let raw_width = svg.width.ceil();
+                    let raw_height = svg.height.ceil();
+                    let decoded_bytes = estimate_decoded_bytes(raw_width, raw_height);
+                    let (width, height, baseline) =
+                        clamp_math_box(raw_width, raw_height, svg.baseline);
                     let svg_bytes = svg.svg.into_bytes();
                     let bytes = svg_bytes.len();
                     CacheEntry::Ready {
                         value: Arc::new(PreparedMath {
                             image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg_bytes)),
-                            width: svg.width.ceil(),
+                            width,
                             height,
-                            baseline: svg.baseline.clamp(0., height),
+                            baseline,
                         }),
                         bytes,
+                        decoded_bytes,
                     }
                 }
                 Err(error) => CacheEntry::Failed(error.into()),
             };
-            let preview_alive = cache.preview.upgrade().is_some();
-            let (evicted, next) = {
-                let mut state = cache.state.lock().expect("math cache poisoned");
-                if preview_alive {
-                    let evicted = state.lru.complete(&key, entry);
-                    let next = state.queue.pop_front();
-                    if next.is_none() {
-                        state.in_flight = state.in_flight.saturating_sub(1);
-                    }
-                    (evicted, next)
-                } else {
-                    state.queue.clear();
-                    state.in_flight = state.in_flight.saturating_sub(1);
-                    (state.lru.drain_ready(), None)
-                }
-            };
             cx.update(|cx| {
-                for math in evicted {
-                    remove_unique_image_asset(math, |math| &math.image, cx);
+                // Retain in the global asset tracker before acquiring
+                // `cache.state` so lock ordering stays strictly disjoint and a
+                // concurrent `release_caches` can never underflow refcounts.
+                if let CacheEntry::Ready { value, .. } = &entry {
+                    retain_asset(value.image.id());
+                }
+                let preview_alive = cache.preview.upgrade().is_some();
+                let (evicted, next, next_gen, drained_stats) = {
+                    let mut state = cache.state.lock().expect("math cache poisoned");
+                    if !preview_alive {
+                        state.generation = state.generation.wrapping_add(1);
+                        state.queue.clear();
+                        state.in_flight = state.in_flight.saturating_sub(1);
+                        let (mut drained, stats) = state.lru.drain_ready();
+                        if let CacheEntry::Ready { value, .. } = entry {
+                            drained.push(value);
+                        }
+                        (drained, None, state.generation, Some(stats))
+                    } else if state.generation != generation {
+                        let next = state.queue.pop_front();
+                        if next.is_none() {
+                            state.in_flight = state.in_flight.saturating_sub(1);
+                        }
+                        let mut evicted = Vec::new();
+                        if let CacheEntry::Ready { value, .. } = entry {
+                            evicted.push(value);
+                        }
+                        (evicted, next, state.generation, None)
+                    } else {
+                        let evicted = state.lru.complete(&key, entry);
+                        let next = state.queue.pop_front();
+                        if next.is_none() {
+                            state.in_flight = state.in_flight.saturating_sub(1);
+                        }
+                        (evicted, next, state.generation, None)
+                    }
+                };
+                release_prepared_assets(evicted, |math| &math.image, None, cx);
+                if let Some(stats) = drained_stats {
+                    crate::typst_world::mem_log(format_args!(
+                        "[mem] math_cache_dropped drained={} svg={}B decoded={}B hits={} misses={} evict={}",
+                        stats.drained,
+                        stats.svg_bytes,
+                        stats.decoded_bytes,
+                        stats.hits,
+                        stats.misses,
+                        stats.evictions,
+                    ));
                 }
                 if preview_alive {
                     if let Some(next) = next {
-                        cache.spawn_render(next, cx);
+                        cache.spawn_render(next, next_gen, cx);
                     }
                     schedule_preview_invalidate(&cache.preview, &cache.invalidate_scheduled, cx);
                 }
@@ -743,7 +1261,7 @@ impl MathCache {
 }
 
 fn math_image_sized(math: &PreparedMath, width: f32, height: f32) -> gpui_kit::Img {
-    img(math.image.clone())
+    tracked_image_element(&math.image)
         .object_fit(ObjectFit::Contain)
         .flex_shrink_0()
         .w(px(width))
@@ -1474,9 +1992,11 @@ enum DiagramLookup {
     Failed(SharedString),
 }
 
-/// Max cached diagrams and encoded SVG byte budget before LRU eviction.
+/// Max cached diagrams, encoded SVG byte budget, and estimated decoded BGRA
+/// byte budget before LRU eviction.
 const DIAGRAM_CACHE_LIMIT: usize = 128;
 const DIAGRAM_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const DIAGRAM_CACHE_MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum concurrent background Mermaid diagram renders.
 const DIAGRAM_MAX_CONCURRENT: usize = 2;
 /// Diagrams are laid out for this text size and scaled with the preview's.
@@ -1486,19 +2006,29 @@ const DIAGRAM_FONT_SIZE: f32 = 16.;
 struct DiagramLru<T> {
     entries: HashMap<(u64, u64), CacheSlot<T>>,
     total_bytes: usize,
+    total_decoded_bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
     clock: u64,
     max_entries: usize,
     max_bytes: usize,
+    max_decoded_bytes: usize,
 }
 
 impl<T> DiagramLru<T> {
-    fn new(max_entries: usize, max_bytes: usize) -> Self {
+    fn new(max_entries: usize, max_bytes: usize, max_decoded_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
             total_bytes: 0,
+            total_decoded_bytes: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
             clock: 0,
             max_entries,
             max_bytes,
+            max_decoded_bytes,
         }
     }
 
@@ -1509,14 +2039,20 @@ impl<T> DiagramLru<T> {
 
     fn get(&mut self, key: &(u64, u64)) -> Option<&CacheEntry<T>> {
         let next_tick = self.clock + 1;
-        let slot = self.entries.get_mut(key)?;
+        let Some(slot) = self.entries.get_mut(key) else {
+            self.misses += 1;
+            return None;
+        };
         self.clock = next_tick;
         slot.last_used = next_tick;
+        if matches!(slot.entry, CacheEntry::Ready { .. }) {
+            self.hits += 1;
+        }
         Some(&slot.entry)
     }
 
     fn insert_pending(&mut self, key: (u64, u64)) -> Vec<Arc<T>> {
-        let evicted = self.evict(self.max_entries.saturating_sub(1), None, None);
+        let mut evicted = self.evict(self.max_entries.saturating_sub(1), None, None, None);
         let tick = self.next_tick();
         if let Some(old) = self.entries.insert(
             key,
@@ -1524,18 +2060,29 @@ impl<T> DiagramLru<T> {
                 entry: CacheEntry::Pending,
                 last_used: tick,
             },
-        ) && let CacheEntry::Ready { bytes, .. } = old.entry
+        ) && let CacheEntry::Ready {
+            value,
+            bytes,
+            decoded_bytes,
+        } = old.entry
         {
             self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(decoded_bytes);
+            evicted.push(value);
         }
         evicted
     }
 
     fn complete(&mut self, key: (u64, u64), entry: CacheEntry<T>) -> Vec<Arc<T>> {
-        let new_bytes = match &entry {
-            CacheEntry::Ready { bytes, .. } => *bytes,
-            CacheEntry::Pending | CacheEntry::Failed(_) => 0,
+        let (new_bytes, new_decoded) = match &entry {
+            CacheEntry::Ready {
+                bytes,
+                decoded_bytes,
+                ..
+            } => (*bytes, *decoded_bytes),
+            CacheEntry::Pending | CacheEntry::Failed(_) => (0, 0),
         };
+        let mut evicted = Vec::new();
         let tick = self.next_tick();
         if let Some(old) = self.entries.insert(
             key,
@@ -1543,15 +2090,30 @@ impl<T> DiagramLru<T> {
                 entry,
                 last_used: tick,
             },
-        ) && let CacheEntry::Ready { bytes, .. } = old.entry
+        ) && let CacheEntry::Ready {
+            value,
+            bytes,
+            decoded_bytes,
+        } = old.entry
         {
             self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(decoded_bytes);
+            evicted.push(value);
         }
         self.total_bytes += new_bytes;
-        self.evict(self.max_entries, Some(self.max_bytes), Some(key))
+        self.total_decoded_bytes += new_decoded;
+        evicted.extend(self.evict(
+            self.max_entries,
+            Some(self.max_bytes),
+            Some(self.max_decoded_bytes),
+            Some(key),
+        ));
+        evicted
     }
 
-    fn drain_ready(&mut self) -> Vec<Arc<T>> {
+    fn drain_ready(&mut self) -> (Vec<Arc<T>>, CacheReleaseStats) {
+        let svg_bytes = self.total_bytes;
+        let decoded_bytes = self.total_decoded_bytes;
         let mut drained = Vec::new();
         for (_, slot) in self.entries.drain() {
             if let CacheEntry::Ready { value, .. } = slot.entry {
@@ -1559,18 +2121,29 @@ impl<T> DiagramLru<T> {
             }
         }
         self.total_bytes = 0;
-        drained
+        self.total_decoded_bytes = 0;
+        let stats = CacheReleaseStats {
+            drained: drained.len(),
+            svg_bytes,
+            decoded_bytes,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+        };
+        (drained, stats)
     }
 
     fn evict(
         &mut self,
         max_entries: usize,
         max_bytes: Option<usize>,
+        max_decoded_bytes: Option<usize>,
         keep: Option<(u64, u64)>,
     ) -> Vec<Arc<T>> {
         let mut evicted = Vec::new();
         while self.entries.len() > max_entries
             || max_bytes.is_some_and(|limit| self.total_bytes > limit)
+            || max_decoded_bytes.is_some_and(|limit| self.total_decoded_bytes > limit)
         {
             let mut victim: Option<((u64, u64), u64)> = None;
             for (&key, slot) in &self.entries {
@@ -1585,9 +2158,15 @@ impl<T> DiagramLru<T> {
                 break;
             };
             if let Some(slot) = self.entries.remove(&key)
-                && let CacheEntry::Ready { value, bytes } = slot.entry
+                && let CacheEntry::Ready {
+                    value,
+                    bytes,
+                    decoded_bytes,
+                } = slot.entry
             {
                 self.total_bytes = self.total_bytes.saturating_sub(bytes);
+                self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(decoded_bytes);
+                self.evictions += 1;
                 evicted.push(value);
             }
         }
@@ -1603,6 +2182,11 @@ impl<T> DiagramLru<T> {
     fn bytes(&self) -> usize {
         self.total_bytes
     }
+
+    #[cfg(test)]
+    fn decoded_bytes(&self) -> usize {
+        self.total_decoded_bytes
+    }
 }
 
 struct DiagramJob {
@@ -1615,6 +2199,7 @@ struct DiagramCacheState {
     lru: DiagramLru<PreparedDiagram>,
     in_flight: usize,
     queue: VecDeque<DiagramJob>,
+    generation: u64,
 }
 
 /// Diagrams rendered for the preview, keyed by source and theme, rendered
@@ -1630,18 +2215,52 @@ impl DiagramCache {
     fn new(preview: &gpui_kit::Entity<TextViewState>) -> Self {
         Self {
             state: Arc::new(Mutex::new(DiagramCacheState {
-                lru: DiagramLru::new(DIAGRAM_CACHE_LIMIT, DIAGRAM_CACHE_MAX_BYTES),
+                lru: DiagramLru::new(
+                    DIAGRAM_CACHE_LIMIT,
+                    DIAGRAM_CACHE_MAX_BYTES,
+                    DIAGRAM_CACHE_MAX_DECODED_BYTES,
+                ),
                 in_flight: 0,
                 queue: VecDeque::new(),
+                generation: 0,
             })),
             preview: preview.downgrade(),
             invalidate_scheduled: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    #[cfg(test)]
+    fn detached() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(DiagramCacheState {
+                lru: DiagramLru::new(
+                    DIAGRAM_CACHE_LIMIT,
+                    DIAGRAM_CACHE_MAX_BYTES,
+                    DIAGRAM_CACHE_MAX_DECODED_BYTES,
+                ),
+                in_flight: 0,
+                queue: VecDeque::new(),
+                generation: 0,
+            })),
+            preview: WeakEntity::new_invalid(),
+            invalidate_scheduled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn release(&self, window: Option<&mut Window>, cx: &mut App) -> CacheReleaseStats {
+        let (drained, stats) = {
+            let mut state = self.state.lock().expect("diagram cache poisoned");
+            state.generation = state.generation.wrapping_add(1);
+            state.queue.clear();
+            state.lru.drain_ready()
+        };
+        release_prepared_assets(drained, |diagram| &diagram.image, window, cx);
+        stats
+    }
+
     fn get(&self, source: &str, theme: DiagramTheme, cx: &mut App) -> DiagramLookup {
         let key = (content_hash(source), hash_value(&theme));
-        let (job, evicted) = {
+        let (job, generation, evicted) = {
             let mut state = self.state.lock().expect("diagram cache poisoned");
             match state.lru.get(&key) {
                 Some(CacheEntry::Ready { value, .. }) => {
@@ -1664,18 +2283,16 @@ impl DiagramCache {
                 state.queue.push_back(pending);
                 None
             };
-            (job, evicted)
+            (job, state.generation, evicted)
         };
-        for diagram in evicted {
-            remove_unique_image_asset(diagram, |diagram| &diagram.image, cx);
-        }
+        release_prepared_assets(evicted, |diagram| &diagram.image, None, cx);
         if let Some(job) = job {
-            self.spawn_render(job, cx);
+            self.spawn_render(job, generation, cx);
         }
         DiagramLookup::Waiting
     }
 
-    fn spawn_render(&self, job: DiagramJob, cx: &mut App) {
+    fn spawn_render(&self, job: DiagramJob, generation: u64, cx: &mut App) {
         let DiagramJob { key, source, theme } = job;
         let id = format!("mermaid-{:x}", key.0);
         let task = cx
@@ -1685,6 +2302,7 @@ impl DiagramCache {
         cx.spawn(async move |cx| {
             let entry = match task.await {
                 Ok(diagram) => {
+                    let decoded_bytes = estimate_decoded_bytes(diagram.width, diagram.height);
                     let svg_bytes = diagram.svg.into_bytes();
                     let bytes = svg_bytes.len();
                     CacheEntry::Ready {
@@ -1694,33 +2312,61 @@ impl DiagramCache {
                             height: diagram.height,
                         }),
                         bytes,
+                        decoded_bytes,
                     }
                 }
                 Err(error) => CacheEntry::Failed(error.into()),
             };
-            let preview_alive = cache.preview.upgrade().is_some();
-            let (evicted, next) = {
-                let mut state = cache.state.lock().expect("diagram cache poisoned");
-                if preview_alive {
-                    let evicted = state.lru.complete(key, entry);
-                    let next = state.queue.pop_front();
-                    if next.is_none() {
-                        state.in_flight = state.in_flight.saturating_sub(1);
-                    }
-                    (evicted, next)
-                } else {
-                    state.queue.clear();
-                    state.in_flight = state.in_flight.saturating_sub(1);
-                    (state.lru.drain_ready(), None)
-                }
-            };
             cx.update(|cx| {
-                for diagram in evicted {
-                    remove_unique_image_asset(diagram, |diagram| &diagram.image, cx);
+                if let CacheEntry::Ready { value, .. } = &entry {
+                    retain_asset(value.image.id());
+                }
+                let preview_alive = cache.preview.upgrade().is_some();
+                let (evicted, next, next_gen, drained_stats) = {
+                    let mut state = cache.state.lock().expect("diagram cache poisoned");
+                    if !preview_alive {
+                        state.generation = state.generation.wrapping_add(1);
+                        state.queue.clear();
+                        state.in_flight = state.in_flight.saturating_sub(1);
+                        let (mut drained, stats) = state.lru.drain_ready();
+                        if let CacheEntry::Ready { value, .. } = entry {
+                            drained.push(value);
+                        }
+                        (drained, None, state.generation, Some(stats))
+                    } else if state.generation != generation {
+                        let next = state.queue.pop_front();
+                        if next.is_none() {
+                            state.in_flight = state.in_flight.saturating_sub(1);
+                        }
+                        let mut evicted = Vec::new();
+                        if let CacheEntry::Ready { value, .. } = entry {
+                            evicted.push(value);
+                        }
+                        (evicted, next, state.generation, None)
+                    } else {
+                        let evicted = state.lru.complete(key, entry);
+                        let next = state.queue.pop_front();
+                        if next.is_none() {
+                            state.in_flight = state.in_flight.saturating_sub(1);
+                        }
+                        (evicted, next, state.generation, None)
+                    }
+                };
+                release_prepared_assets(evicted, |diagram| &diagram.image, None, cx);
+                if let Some(stats) = drained_stats {
+                    crate::typst_world::mem_log(format_args!(
+                        "[mem] diagram_cache_dropped drained={} svg={}B decoded={}B hits={} misses={} evict={}",
+                        stats.drained,
+                        stats.svg_bytes,
+                        stats.decoded_bytes,
+                        stats.hits,
+                        stats.misses,
+                        stats.evictions,
+                    ));
                 }
                 if preview_alive {
                     if let Some(next) = next {
-                        cache.spawn_render(next, cx);
+                        cache.spawn_render(next, next_gen, cx);
                     }
                     schedule_preview_invalidate(&cache.preview, &cache.invalidate_scheduled, cx);
                 }
@@ -1841,7 +2487,7 @@ impl MarkdownPlugin for MermaidPlugin {
                                 }
                             })
                             .child(
-                                img(diagram.image.clone())
+                                tracked_image_element(&diagram.image)
                                     .object_fit(ObjectFit::Contain)
                                     .w_full()
                                     .aspect_ratio(diagram.width / diagram.height),
@@ -2064,7 +2710,7 @@ mod tests {
         assert!(segment.set(extensions.clone()).is_ok());
         assert!(nested.set(extensions.clone()).is_ok());
 
-        let roots = ExtensionRoots(vec![full, segment, nested]);
+        let roots = ExtensionRoots::from_roots(vec![full, segment, nested]);
         let weak_roots = roots.downgrade_all();
         assert_eq!(weak_roots.len(), 3);
         assert!(weak_roots.iter().all(|weak| weak.strong_count() == 1));
@@ -2088,7 +2734,7 @@ mod tests {
         let b = key("b", MathStyle::Inline, 16., 1);
         let c = key("c", MathStyle::Inline, 16., 1);
 
-        let mut lru = MathLru::new(2, 100);
+        let mut lru = MathLru::new(2, 100, 1000);
         assert!(lru.insert_pending(a.clone()).is_empty());
         assert!(
             lru.complete(
@@ -2096,6 +2742,7 @@ mod tests {
                 CacheEntry::Ready {
                     value: Arc::new(1u32),
                     bytes: 10,
+                    decoded_bytes: 100,
                 }
             )
             .is_empty()
@@ -2107,6 +2754,7 @@ mod tests {
                 CacheEntry::Ready {
                     value: Arc::new(2u32),
                     bytes: 10,
+                    decoded_bytes: 100,
                 }
             )
             .is_empty()
@@ -2131,20 +2779,21 @@ mod tests {
         );
 
         // Pending entries are never evicted when over count.
-        let mut pending_only = MathLru::<u32>::new(2, 100);
+        let mut pending_only = MathLru::<u32>::new(2, 100, 1000);
         assert!(pending_only.insert_pending(a.clone()).is_empty());
         assert!(pending_only.insert_pending(b.clone()).is_empty());
         assert!(pending_only.insert_pending(c.clone()).is_empty());
         assert_eq!(pending_only.len(), 3);
 
         // Byte-budget eviction removes oldest ready entry, never the just-completed one.
-        let mut bytes_lru = MathLru::new(10, 20);
+        let mut bytes_lru = MathLru::new(10, 20, 1000);
         bytes_lru.insert_pending(a.clone());
         bytes_lru.complete(
             &a,
             CacheEntry::Ready {
                 value: Arc::new(1u32),
                 bytes: 8,
+                decoded_bytes: 100,
             },
         );
         bytes_lru.insert_pending(b.clone());
@@ -2153,6 +2802,7 @@ mod tests {
             CacheEntry::Ready {
                 value: Arc::new(2u32),
                 bytes: 8,
+                decoded_bytes: 100,
             },
         );
         assert!(
@@ -2166,6 +2816,7 @@ mod tests {
             CacheEntry::Ready {
                 value: Arc::new(3u32),
                 bytes: 8,
+                decoded_bytes: 100,
             },
         );
         assert_eq!(evicted.len(), 1);
@@ -2190,6 +2841,7 @@ mod tests {
             CacheEntry::Ready {
                 value: Arc::new(4u32),
                 bytes: 30,
+                decoded_bytes: 100,
             },
         );
         assert_eq!(evicted.len(), 2);
@@ -2204,7 +2856,7 @@ mod tests {
 
     #[test]
     fn diagram_lru_evicts_lru_by_count_and_bytes_and_hashes_theme_structurally() {
-        let mut lru = DiagramLru::new(2, 20);
+        let mut lru = DiagramLru::new(2, 20, 1000);
         assert!(lru.insert_pending((1, 0)).is_empty());
         assert!(
             lru.complete(
@@ -2212,6 +2864,7 @@ mod tests {
                 CacheEntry::Ready {
                     value: Arc::new(10u32),
                     bytes: 10,
+                    decoded_bytes: 100,
                 }
             )
             .is_empty()
@@ -2223,6 +2876,7 @@ mod tests {
                 CacheEntry::Ready {
                     value: Arc::new(20u32),
                     bytes: 10,
+                    decoded_bytes: 100,
                 }
             )
             .is_empty()
@@ -2236,6 +2890,7 @@ mod tests {
             CacheEntry::Ready {
                 value: Arc::new(30u32),
                 bytes: 15,
+                decoded_bytes: 100,
             },
         );
         assert_eq!(evicted.len(), 1);
@@ -2248,6 +2903,212 @@ mod tests {
         dark.dark = true;
         assert_eq!(hash_value(&light), hash_value(&light.clone()));
         assert_ne!(hash_value(&light), hash_value(&dark));
+    }
+
+    #[test]
+    fn decoded_byte_budget_evicts_before_svg_budget_or_count() {
+        assert_eq!(estimate_decoded_bytes(100., 50.), 100 * 50 * 16);
+        assert_eq!(estimate_decoded_bytes(0., 50.), 0);
+        assert_eq!(estimate_decoded_bytes(f32::NAN, 50.), 0);
+        // Oversized dimensions clamp at GPUI's MAX_SIZE (8192px).
+        assert_eq!(estimate_decoded_bytes(8192., 4096.), 8192 * 4096 * 4);
+
+        let (cw, ch, cb) = clamp_math_box(4000., 500., 250.);
+        assert!(estimate_decoded_bytes(cw, ch) <= MATH_SINGLE_MAX_DECODED_BYTES);
+        assert!(cb >= 0. && cb <= ch);
+        assert_eq!(clamp_math_box(400., 40., 20.), (400., 40., 20.));
+
+        let key = |tex: &str| MathKey {
+            tex: tex.to_string(),
+            style: MathStyle::Display,
+            font_size_bits: 16f32.to_bits(),
+            rgba: 1,
+        };
+        let mut math_lru = MathLru::new(100, 1024 * 1024, 500);
+        math_lru.insert_pending(key("a"));
+        math_lru.complete(
+            &key("a"),
+            CacheEntry::Ready {
+                value: Arc::new(1u32),
+                bytes: 10,
+                decoded_bytes: 200,
+            },
+        );
+        math_lru.insert_pending(key("b"));
+        math_lru.complete(
+            &key("b"),
+            CacheEntry::Ready {
+                value: Arc::new(2u32),
+                bytes: 10,
+                decoded_bytes: 200,
+            },
+        );
+        math_lru.insert_pending(key("c"));
+        let evicted = math_lru.complete(
+            &key("c"),
+            CacheEntry::Ready {
+                value: Arc::new(3u32),
+                bytes: 10,
+                decoded_bytes: 200,
+            },
+        );
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(*evicted[0], 1);
+        assert_eq!(math_lru.decoded_bytes(), 400);
+
+        let mut diagram_lru = DiagramLru::new(100, 1024 * 1024, 500);
+        diagram_lru.insert_pending((1, 0));
+        diagram_lru.complete(
+            (1, 0),
+            CacheEntry::Ready {
+                value: Arc::new(10u32),
+                bytes: 10,
+                decoded_bytes: 250,
+            },
+        );
+        diagram_lru.insert_pending((2, 0));
+        diagram_lru.complete(
+            (2, 0),
+            CacheEntry::Ready {
+                value: Arc::new(20u32),
+                bytes: 10,
+                decoded_bytes: 250,
+            },
+        );
+        diagram_lru.insert_pending((3, 0));
+        let evicted = diagram_lru.complete(
+            (3, 0),
+            CacheEntry::Ready {
+                value: Arc::new(30u32),
+                bytes: 10,
+                decoded_bytes: 250,
+            },
+        );
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(*evicted[0], 10);
+        assert_eq!(diagram_lru.decoded_bytes(), 500);
+    }
+
+    #[test]
+    fn asset_tracker_refcounts_shared_content_and_retries_deferred_releases() {
+        let mut tracker = AssetTracker::default();
+        let svg_a = Arc::new(Image::from_bytes(ImageFormat::Svg, b"<svg/>".to_vec()));
+        let svg_b = Arc::new(Image::from_bytes(ImageFormat::Svg, b"<svg/>".to_vec()));
+        assert_eq!(svg_a.id(), svg_b.id());
+        let id = svg_a.id();
+
+        // Two caches retain identical SVG bytes; releasing the first keeps the asset.
+        tracker.retain(id);
+        tracker.retain(id);
+        assert!(tracker.decrement_if_zero(id).is_none());
+        assert_eq!(tracker.stats().active, 1);
+
+        // Releasing the second hits refcount 0; with an extra clone held, it defers.
+        let held_clone = svg_b.clone();
+        let render_image = tracker.decrement_if_zero(id).expect("refcount hits zero");
+        assert!(Arc::strong_count(&svg_b) > 1);
+        tracker.defer_release(id, svg_b, render_image);
+        assert_eq!(tracker.stats().pending, 1);
+        assert_eq!(tracker.stats().deferred, 1);
+
+        // While the extra clone is alive, retry keeps the item queued.
+        let (ready, has_more) = tracker.drain_ready_pending();
+        assert!(ready.is_empty());
+        assert!(has_more);
+        assert_eq!(tracker.stats().pending, 1);
+
+        // Once the extra clone drops, retry releases it cleanly.
+        drop(held_clone);
+        let (ready, has_more) = tracker.drain_ready_pending();
+        assert_eq!(ready.len(), 1);
+        assert!(!has_more);
+        assert_eq!(tracker.stats().pending, 0);
+        assert_eq!(tracker.stats().removed, 1);
+        drop(ready);
+
+        // Re-retaining a pending content hash cancels its stale pending release.
+        let svg_c = Arc::new(Image::from_bytes(ImageFormat::Svg, b"<svg/>".to_vec()));
+        tracker.retain(id);
+        let render_image = tracker.decrement_if_zero(id).expect("refcount hits zero");
+        tracker.defer_release(id, svg_c, render_image);
+        assert_eq!(tracker.stats().pending, 1);
+        tracker.retain(id);
+        assert_eq!(tracker.stats().pending, 0);
+        assert_eq!(tracker.stats().active, 1);
+    }
+
+    #[gpui_kit::test]
+    fn extension_roots_release_caches_is_idempotent(cx: &mut gpui_kit::TestAppContext) {
+        let roots = ExtensionRoots::from_roots(Vec::new());
+        let math_svg = Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            b"<svg width=\"10\" height=\"10\"></svg>".to_vec(),
+        ));
+        let diagram_svg = Arc::new(Image::from_bytes(
+            ImageFormat::Svg,
+            b"<svg width=\"20\" height=\"20\"></svg>".to_vec(),
+        ));
+        let math_id = math_svg.id();
+        let diagram_id = diagram_svg.id();
+        {
+            let mut tracker = ASSET_TRACKER.lock().expect("asset tracker poisoned");
+            tracker.retain(math_id);
+            tracker.retain(diagram_id);
+        }
+        {
+            let mut state = roots.math_cache.state.lock().expect("math cache poisoned");
+            state.lru.complete(
+                &MathKey {
+                    tex: "x".to_string(),
+                    style: MathStyle::Inline,
+                    font_size_bits: 16f32.to_bits(),
+                    rgba: 1,
+                },
+                CacheEntry::Ready {
+                    value: Arc::new(PreparedMath {
+                        image: math_svg,
+                        width: 10.,
+                        height: 10.,
+                        baseline: 5.,
+                    }),
+                    bytes: 36,
+                    decoded_bytes: estimate_decoded_bytes(10., 10.),
+                },
+            );
+            state.queue.push_back(MathKey {
+                tex: "y".to_string(),
+                style: MathStyle::Inline,
+                font_size_bits: 16f32.to_bits(),
+                rgba: 1,
+            });
+        }
+        {
+            let mut state = roots
+                .diagram_cache
+                .state
+                .lock()
+                .expect("diagram cache poisoned");
+            state.lru.complete(
+                (42, 0),
+                CacheEntry::Ready {
+                    value: Arc::new(PreparedDiagram {
+                        image: diagram_svg,
+                        width: 20.,
+                        height: 20.,
+                    }),
+                    bytes: 36,
+                    decoded_bytes: estimate_decoded_bytes(20., 20.),
+                },
+            );
+        }
+        cx.update(|cx| {
+            roots.release_caches(None, cx);
+            roots.release_caches(None, cx);
+        });
+        assert_eq!(roots.math_cache.state.lock().unwrap().lru.len(), 0);
+        assert!(roots.math_cache.state.lock().unwrap().queue.is_empty());
+        assert_eq!(roots.diagram_cache.state.lock().unwrap().lru.len(), 0);
+        assert!(roots.diagram_cache.state.lock().unwrap().queue.is_empty());
     }
 
     #[test]
