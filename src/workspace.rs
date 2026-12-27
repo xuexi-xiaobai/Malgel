@@ -4,7 +4,7 @@
 //! changed by other programs, and remembers the session.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashSet,
     ops::Range,
     path::{Path, PathBuf},
@@ -19,10 +19,11 @@ use gpui_kit::{
     IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, PathPromptOptions,
     Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, WindowBounds,
-    WindowControlArea, WindowKind, WindowOptions,
+    WindowControlArea, WindowHandle, WindowKind, WindowOptions,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, IndexPath, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
+        ActiveTheme as _, ElementExt as _, Icon, IndexPath, Selectable as _, Sizable as _,
+        TitleBar, WindowExt as _,
         button::{Button, ButtonGroup, ButtonVariants as _},
         checkbox::Checkbox,
         command::{Command, CommandItem, CommandState},
@@ -150,6 +151,20 @@ fn compute_insert_index(len: usize, from: usize, target: usize, after: bool) -> 
     insert_at.min(len - 1)
 }
 
+/// Resolve a window-local drop point inside a target workspace into an
+/// optional tab anchor and whether to insert after it.
+fn insert_target_for_local_pos(
+    tabs: &[(EntityId, Bounds<Pixels>)],
+    local_pos: Point<Pixels>,
+) -> (Option<EntityId>, bool) {
+    for &(id, bounds) in tabs {
+        if bounds.contains(&local_pos) {
+            return (Some(id), local_pos.x >= bounds.center().x);
+        }
+    }
+    (None, true)
+}
+
 /// What the watcher found for one open file.
 enum DiskChange {
     Missing,
@@ -184,6 +199,10 @@ pub struct Workspace {
     drop_zone: Option<DropZone>,
     tab_insert: Option<(EntityId, bool)>,
     dragging_tab_detach: bool,
+    merge_hover: bool,
+    cross_window_hover: Option<AnyWindowHandle>,
+    tab_bounds: Rc<RefCell<Vec<(EntityId, Bounds<Pixels>)>>>,
+    tab_bar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pending_tab_drag: Option<(EntityId, Point<Pixels>)>,
     _watch_task: Task<()>,
     document_subscriptions: Vec<(EntityId, Vec<Subscription>)>,
@@ -290,6 +309,10 @@ impl Workspace {
             drop_zone: None,
             tab_insert: None,
             dragging_tab_detach: false,
+            merge_hover: false,
+            cross_window_hover: None,
+            tab_bounds: Rc::new(RefCell::new(Vec::new())),
+            tab_bar_bounds: Rc::new(RefCell::new(None)),
             pending_tab_drag: None,
             _watch_task: watch_task,
             document_subscriptions: Vec::new(),
@@ -428,7 +451,7 @@ impl Workspace {
 
     fn shows_tabs(&self, cx: &App) -> bool {
         let settings = AppSettings::get(cx);
-        !settings.focus_mode && (settings.tabs || self.documents.len() > 1)
+        !settings.focus_mode && (settings.tabs || self.detached || self.documents.len() > 1)
     }
 
     fn add_document(
@@ -621,7 +644,127 @@ impl Workspace {
     fn clear_tab_drag_state(&mut self) {
         self.tab_insert = None;
         self.dragging_tab_detach = false;
+        self.merge_hover = false;
+        self.cross_window_hover = None;
         self.pending_tab_drag = None;
+    }
+
+    fn clear_cross_window_hover(&mut self, cx: &mut App) {
+        if let Some(prev) = self.cross_window_hover.take()
+            && let Some(handle) = prev.downcast::<Workspace>()
+        {
+            _ = handle.update(cx, |ws, _, cx| {
+                if ws.tab_insert.is_some() || ws.merge_hover {
+                    ws.tab_insert = None;
+                    ws.merge_hover = false;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    fn find_merge_target(
+        source_handle: AnyWindowHandle,
+        screen_pos: Point<Pixels>,
+        cx: &mut App,
+    ) -> Option<(WindowHandle<Workspace>, Option<EntityId>, bool, bool)> {
+        let mut fallback: Option<(WindowHandle<Workspace>, Option<EntityId>, bool, bool)> = None;
+        for handle in cx.windows() {
+            if handle == source_handle {
+                continue;
+            }
+            let Some(target_handle) = handle.downcast::<Workspace>() else {
+                continue;
+            };
+            let hit = target_handle
+                .update(cx, |ws, target_window, _| {
+                    let bounds = target_window.bounds();
+                    if !bounds.contains(&screen_pos) {
+                        return None;
+                    }
+                    let local_pos = point(
+                        screen_pos.x - bounds.origin.x,
+                        screen_pos.y - bounds.origin.y,
+                    );
+                    let over_bar = ws
+                        .tab_bar_bounds
+                        .borrow()
+                        .is_some_and(|bar| bar.contains(&local_pos));
+                    let (target_tab, after) =
+                        insert_target_for_local_pos(&ws.tab_bounds.borrow(), local_pos);
+                    Some((target_tab, after, over_bar))
+                })
+                .ok()
+                .flatten();
+            if let Some((target_tab, after, over_bar)) = hit {
+                let candidate = (target_handle, target_tab, after, over_bar);
+                if over_bar {
+                    return Some(candidate);
+                }
+                fallback = Some(candidate);
+            }
+        }
+        fallback
+    }
+
+    fn update_cross_window_hover(
+        &mut self,
+        source_handle: AnyWindowHandle,
+        screen_pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = Self::find_merge_target(source_handle, screen_pos, cx);
+        let next_handle = target
+            .as_ref()
+            .map(|(h, _, _, _)| AnyWindowHandle::from(*h));
+        if self.cross_window_hover != next_handle {
+            self.clear_cross_window_hover(cx);
+        }
+        if let Some((target_handle, target_tab, after, over_bar)) = target {
+            self.cross_window_hover = Some(AnyWindowHandle::from(target_handle));
+            self.set_tab_drag_state(None, false, cx);
+            _ = target_handle.update(cx, |ws, _, cx| {
+                let next_insert = if over_bar {
+                    target_tab.map(|id| (id, after))
+                } else {
+                    None
+                };
+                if ws.tab_insert != next_insert || !ws.merge_hover {
+                    ws.tab_insert = next_insert;
+                    ws.merge_hover = true;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    fn try_merge_tab_into_other_window(
+        &mut self,
+        doc_id: EntityId,
+        screen_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.clear_cross_window_hover(cx);
+        let Some((target_handle, target_tab, after, _)) =
+            Self::find_merge_target(window.window_handle(), screen_pos, cx)
+        else {
+            return false;
+        };
+        let Some(doc) = self.take_document(doc_id, window, cx) else {
+            return false;
+        };
+        let inserted = target_handle.update(cx, |target_ws, target_window, cx| {
+            target_ws.clear_tab_drag_state();
+            let insert_at = target_tab
+                .and_then(|id| target_ws.document_index(id))
+                .map(|ix| if after { ix + 1 } else { ix })
+                .unwrap_or(target_ws.documents.len())
+                .min(target_ws.documents.len());
+            target_ws.insert_document(doc, insert_at, true, target_window, cx);
+            target_window.activate_window();
+        });
+        inserted.is_ok()
     }
 
     fn set_tab_drag_state(
@@ -2191,7 +2334,10 @@ impl Workspace {
         let ws_tab_drag = cx.weak_entity();
         let source_window = window.window_handle();
         let tab_insert = self.tab_insert;
+        let merge_hover = self.merge_hover;
         let last_tab_id = self.documents.last().map(|doc| doc.entity_id());
+        self.tab_bounds.borrow_mut().clear();
+        let tab_bar_bounds = Rc::clone(&self.tab_bar_bounds);
         h_flex()
             .id("tabs")
             .h(px(34.))
@@ -2199,11 +2345,18 @@ impl Workspace {
             .px_1()
             .gap_0p5()
             .border_b_1()
-            .border_color(if over_new_tab { primary } else { border })
-            .bg(if over_new_tab {
+            .border_color(if over_new_tab || merge_hover {
+                primary
+            } else {
+                border
+            })
+            .bg(if over_new_tab || merge_hover {
                 primary.opacity(0.14)
             } else {
                 tab_bar
+            })
+            .on_prepaint(move |bounds, _, _| {
+                *tab_bar_bounds.borrow_mut() = Some(bounds);
             })
             .on_drag_move::<DraggedTab>(cx.listener(
                 move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
@@ -2290,6 +2443,7 @@ impl Workspace {
                             doc_id: id,
                             name: name.clone(),
                         };
+                        let tab_bounds = Rc::clone(&self.tab_bounds);
                         h_flex()
                             .id(("tab", id.as_u64()))
                             .group("tab")
@@ -2303,6 +2457,14 @@ impl Workspace {
                             .rounded_md()
                             .text_sm()
                             .cursor_pointer()
+                            .on_prepaint(move |bounds, _, _| {
+                                let mut list = tab_bounds.borrow_mut();
+                                if let Some(entry) = list.iter_mut().find(|(tid, _)| *tid == id) {
+                                    entry.1 = bounds;
+                                } else {
+                                    list.push((id, bounds));
+                                }
+                            })
                             .when(active, |this| {
                                 this.bg(tab_active_bg)
                                     .text_color(tab_active_fg)
@@ -3670,9 +3832,15 @@ impl Render for Workspace {
             if self.dragging_markdown || self.drop_zone.is_some() {
                 self.clear_drop_state();
             }
-            if self.tab_insert.is_some() || self.dragging_tab_detach {
+            if self.tab_insert.is_some()
+                || self.dragging_tab_detach
+                || self.merge_hover
+                || self.cross_window_hover.is_some()
+            {
                 self.tab_insert = None;
                 self.dragging_tab_detach = false;
+                self.merge_hover = false;
+                self.cross_window_hover = None;
             }
         }
         // Keyboard commands need a focused element inside the workspace; if
@@ -3825,7 +3993,16 @@ impl Render for Workspace {
                                 .on_drop::<DraggedTab>(cx.listener(
                                     |this, drag: &DraggedTab, window, cx| {
                                         if drag.source.entity_id() == cx.entity_id() {
-                                            this.detach_tab_to_window(drag.doc_id, window, cx);
+                                            let screen_pos =
+                                                window.bounds().origin + window.mouse_position();
+                                            if !this.try_merge_tab_into_other_window(
+                                                drag.doc_id,
+                                                screen_pos,
+                                                window,
+                                                cx,
+                                            ) {
+                                                this.detach_tab_to_window(drag.doc_id, window, cx);
+                                            }
                                         } else {
                                             this.adopt_tab(drag, None, true, window, cx);
                                         }
@@ -4092,9 +4269,21 @@ impl Render for Workspace {
                 })
             }))
             .on_drag_move::<DraggedTab>(cx.listener(
-                |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                |this, event: &DragMoveEvent<DraggedTab>, window, cx| {
                     if event.drag(cx).source.entity_id() == cx.entity_id() {
-                        this.pending_tab_drag = Some((event.drag(cx).doc_id, event.event.position));
+                        let pos = event.event.position;
+                        this.pending_tab_drag = Some((event.drag(cx).doc_id, pos));
+                        let viewport = window.viewport_size();
+                        let outside = pos.x < px(0.)
+                            || pos.y < px(0.)
+                            || pos.x > viewport.width
+                            || pos.y > viewport.height;
+                        if outside {
+                            let screen_pos = window.bounds().origin + pos;
+                            this.update_cross_window_hover(window.window_handle(), screen_pos, cx);
+                        } else if this.cross_window_hover.is_some() {
+                            this.clear_cross_window_hover(cx);
+                        }
                     }
                 },
             ))
@@ -4108,10 +4297,16 @@ impl Render for Workspace {
                         || pos.x > viewport.width
                         || pos.y > viewport.height;
                     if outside && this.pending_tab_drag.is_some() {
-                        cx.defer_in(window, |this, window, cx| {
+                        let screen_pos = window.bounds().origin + pos;
+                        cx.defer_in(window, move |this, window, cx| {
                             if let Some((doc_id, _)) = this.pending_tab_drag.take() {
                                 this.tab_insert = None;
                                 this.dragging_tab_detach = false;
+                                if this
+                                    .try_merge_tab_into_other_window(doc_id, screen_pos, window, cx)
+                                {
+                                    return;
+                                }
                                 if this.documents.len() > 1 {
                                     this.detach_tab_to_window(doc_id, window, cx);
                                 } else {
@@ -4124,7 +4319,10 @@ impl Render for Workspace {
             )
             .on_drop::<DraggedTab>(cx.listener(|this, drag: &DraggedTab, window, cx| {
                 if drag.source.entity_id() == cx.entity_id() {
-                    this.detach_tab_to_window(drag.doc_id, window, cx);
+                    let screen_pos = window.bounds().origin + window.mouse_position();
+                    if !this.try_merge_tab_into_other_window(drag.doc_id, screen_pos, window, cx) {
+                        this.detach_tab_to_window(drag.doc_id, window, cx);
+                    }
                 } else {
                     this.adopt_tab(drag, None, true, window, cx);
                 }
@@ -4635,6 +4833,67 @@ mod tests {
                 assert_eq!(ws.active_document().entity_id(), id_b);
                 assert_eq!(ws.active, 2);
             });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn insert_target_for_local_pos_picks_before_after_and_tail(cx: &mut gpui_kit::TestAppContext) {
+        let (a, b) = cx.update(|cx| (cx.new(|_| ()).entity_id(), cx.new(|_| ()).entity_id()));
+        let tabs = vec![
+            (
+                a,
+                Bounds::new(point(px(0.), px(0.)), size(px(100.), px(28.))),
+            ),
+            (
+                b,
+                Bounds::new(point(px(104.), px(0.)), size(px(100.), px(28.))),
+            ),
+        ];
+        assert_eq!(
+            insert_target_for_local_pos(&tabs, point(px(20.), px(14.))),
+            (Some(a), false)
+        );
+        assert_eq!(
+            insert_target_for_local_pos(&tabs, point(px(80.), px(14.))),
+            (Some(a), true)
+        );
+        assert_eq!(
+            insert_target_for_local_pos(&tabs, point(px(160.), px(14.))),
+            (Some(b), true)
+        );
+        assert_eq!(
+            insert_target_for_local_pos(&tabs, point(px(260.), px(14.))),
+            (None, true)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn detached_window_always_shows_tab_bar(cx: &mut gpui_kit::TestAppContext) {
+        let (workspace, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        tabs: false,
+                        focus_mode: false,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                let menu_bar = crate::menus::init(cx);
+                let doc = cx.new(|cx| {
+                    DocumentView::new("Detached".to_string(), None, LineEnding::Lf, window, cx)
+                });
+                Workspace::new_with_document(doc, menu_bar, window, cx)
+            })
+        };
+        cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert!(ws.detached);
+            assert_eq!(ws.documents.len(), 1);
+            assert!(ws.shows_tabs(cx));
         });
     }
 
