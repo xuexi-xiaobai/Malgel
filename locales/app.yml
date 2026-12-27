@@ -225,12 +225,24 @@ doc.untitled:
   es: "Sin título"
   zh-CN: "未命名"
   ja: "名称未設定"
+drop.new_tab:
+  en: "Drop to open in new tab"
+  fr: "Déposez pour ouvrir dans un nouvel onglet"
+  es: "Suelta para abrir en una nueva pestaña"
+  zh-CN: "松开以新建标签页"
+  ja: "ドロップして新しいタブで開く"
 drop.not_markdown:
   en: "Drop a Markdown or text file to open it."
   fr: "Déposez un fichier Markdown ou texte pour l’ouvrir."
   es: "Suelta un archivo Markdown o de texto para abrirlo."
   zh-CN: "拖放 Markdown 或文本文件即可打开。"
   ja: "Markdown またはテキストファイルをドロップすると開きます。"
+drop.replace_current:
+  en: "Drop to replace current"
+  fr: "Déposez pour remplacer le document actif"
+  es: "Suelta para reemplazar el documento actual"
+  zh-CN: "松开以覆盖当前文档"
+  ja: "ドロップして現在の文書を置き換える"
 editor.aria:
   en: "Markdown source"
   fr: "Source Markdown"

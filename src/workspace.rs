@@ -18,6 +18,7 @@ use gpui_kit::{
     Focusable, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, UniformListScrollHandle, Window, WindowBounds,
+    WindowControlArea,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, IndexPath, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
@@ -75,6 +76,8 @@ enum AfterConfirm {
     /// discard unsaved changes on that document.
     OpenDialog(Option<EntityId>),
     OpenPath(PathBuf),
+    /// Replace the active document after confirming unsaved changes.
+    ReplacePath(PathBuf),
     /// Open a linked document in place of the current one, at a heading.
     OpenLink(PathBuf, Option<String>),
     CloseDocument(EntityId),
@@ -90,6 +93,13 @@ enum Placement {
     Default,
     NewTab,
     ReplaceActive,
+}
+
+/// Which drop area the dragged Markdown file is currently over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropZone {
+    NewTab,
+    Replace,
 }
 
 /// What the watcher found for one open file.
@@ -121,6 +131,8 @@ pub struct Workspace {
     /// Files changed on disk that are waiting for the user to decide.
     pending_disk_prompt: HashSet<EntityId>,
     last_session: Option<Session>,
+    dragging_markdown: bool,
+    drop_zone: Option<DropZone>,
     _watch_task: Task<()>,
     document_subscriptions: Vec<(EntityId, Vec<Subscription>)>,
     _subscriptions: Vec<Subscription>,
@@ -195,6 +207,8 @@ impl Workspace {
             discarded: HashSet::new(),
             pending_disk_prompt: HashSet::new(),
             last_session: None,
+            dragging_markdown: false,
+            drop_zone: None,
             _watch_task: watch_task,
             document_subscriptions: Vec::new(),
             _subscriptions: subscriptions,
@@ -1040,6 +1054,9 @@ impl Workspace {
             AfterConfirm::OpenPath(path) => {
                 self.load_path(path, Placement::Default, None, window, cx)
             }
+            AfterConfirm::ReplacePath(path) => {
+                self.load_path(path, Placement::ReplaceActive, None, window, cx)
+            }
             AfterConfirm::OpenLink(path, anchor) => {
                 self.load_path(path, Placement::ReplaceActive, anchor, window, cx)
             }
@@ -1450,12 +1467,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let documents: Vec<PathBuf> = paths
-            .paths()
-            .iter()
-            .filter(|path| is_markdown_path(path))
-            .cloned()
-            .collect();
+        self.clear_drop_state();
+        let documents = markdown_paths(paths);
         if !documents.is_empty() {
             self.open_paths(documents, window, cx);
             return;
@@ -1468,6 +1481,108 @@ impl Workspace {
             return;
         }
         self.notify_error(tr!("drop.not_markdown"), window, cx);
+    }
+
+    fn on_drop_paths_new_tab(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_drop_state();
+        let documents = markdown_paths(paths);
+        if documents.is_empty() {
+            self.notify_error(tr!("drop.not_markdown"), window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        for path in documents {
+            let canonical = path.canonicalize().unwrap_or(path);
+            if let Some(ix) = self
+                .documents
+                .iter()
+                .position(|doc| doc.read(cx).path() == Some(&canonical))
+            {
+                self.activate(ix, window, cx);
+                continue;
+            }
+            self.load_path(canonical, Placement::NewTab, None, window, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_drop_paths_replace(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_drop_state();
+        let documents = markdown_paths(paths);
+        if documents.is_empty() {
+            if AppSettings::get(cx).layout.shows_editor() || AppSettings::get(cx).focus_mode {
+                let paths = paths.paths().to_vec();
+                self.active_document()
+                    .clone()
+                    .update(cx, |doc, cx| doc.drop_images(&paths, window, cx));
+                cx.stop_propagation();
+                return;
+            }
+            self.notify_error(tr!("drop.not_markdown"), window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let mut iter = documents.into_iter();
+        if let Some(first) = iter.next() {
+            let canonical = first.canonicalize().unwrap_or(first);
+            if let Some(ix) = self
+                .documents
+                .iter()
+                .position(|doc| doc.read(cx).path() == Some(&canonical))
+            {
+                self.activate(ix, window, cx);
+            } else if self.active_document().read(cx).is_dirty() {
+                self.confirm_unsaved(
+                    self.active_document().clone(),
+                    AfterConfirm::ReplacePath(canonical),
+                    window,
+                    cx,
+                );
+            } else {
+                self.load_path(canonical, Placement::ReplaceActive, None, window, cx);
+            }
+        }
+        for path in iter {
+            let canonical = path.canonicalize().unwrap_or(path);
+            if let Some(ix) = self
+                .documents
+                .iter()
+                .position(|doc| doc.read(cx).path() == Some(&canonical))
+            {
+                self.activate(ix, window, cx);
+                continue;
+            }
+            self.load_path(canonical, Placement::NewTab, None, window, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    fn clear_drop_state(&mut self) {
+        self.dragging_markdown = false;
+        self.drop_zone = None;
+    }
+
+    fn set_drop_state(
+        &mut self,
+        dragging_markdown: bool,
+        zone: Option<DropZone>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dragging_markdown != dragging_markdown || self.drop_zone != zone {
+            self.dragging_markdown = dragging_markdown;
+            self.drop_zone = zone;
+            cx.notify();
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1614,6 +1729,14 @@ impl Workspace {
             }
         };
         let bar_width = (window.viewport_size().width - bar_left_pad - controls_w).max(px(0.));
+        // Size the menu bar tightly around the active locale's menu labels so
+        // `.occlude()` never steals drag or double-click maximize from the
+        // empty space to the right of the last menu item.
+        let menus_width = if show_menu_bar {
+            menu_bar_width(window, cx).min(bar_width)
+        } else {
+            px(0.)
+        };
 
         let layout_button = |id: &'static str, icon: IconName, tooltip: SharedString, value| {
             Button::new(id)
@@ -1645,7 +1768,7 @@ impl Workspace {
                                 // bar's drag area behind them on Windows.
                                 .occlude()
                                 .h_full()
-                                .w(rems(19.))
+                                .w(menus_width)
                                 .min_w_0()
                                 .flex_shrink(1.0)
                                 .overflow_hidden()
@@ -1655,10 +1778,11 @@ impl Workspace {
                     })
                     .child(
                         // Bounded middle region keeps the title clear of menus and
-                        // buttons while remaining draggable.
+                        // buttons while remaining draggable and double-click maximizable.
                         h_flex()
                             .id("title-bar-title")
                             .debug_selector(|| "title-bar-title".to_string())
+                            .window_control_area(WindowControlArea::Drag)
                             .flex_1()
                             .min_w_0()
                             .px_2()
@@ -1791,6 +1915,12 @@ impl Workspace {
                 theme.list_active,
             )
         };
+        let dragging_md = self.dragging_markdown;
+        let over_new_tab = dragging_md && self.drop_zone == Some(DropZone::NewTab);
+        let primary = cx.theme().primary;
+        let primary_fg = cx.theme().primary_foreground;
+        let drop_target = cx.theme().drop_target;
+        let ws_tab_drag = cx.weak_entity();
         h_flex()
             .id("tabs")
             .h(px(34.))
@@ -1798,8 +1928,27 @@ impl Workspace {
             .px_1()
             .gap_0p5()
             .border_b_1()
-            .border_color(border)
-            .bg(tab_bar)
+            .border_color(if over_new_tab { primary } else { border })
+            .bg(if over_new_tab {
+                primary.opacity(0.14)
+            } else {
+                tab_bar
+            })
+            .on_drop(cx.listener(Self::on_drop_paths_new_tab))
+            .drag_over::<ExternalPaths>(move |style, paths, _, cx| {
+                let has_md = has_markdown_paths(paths);
+                if has_md {
+                    let ws = ws_tab_drag.clone();
+                    cx.defer(move |cx| {
+                        _ = ws.update(cx, |this, cx| {
+                            this.set_drop_state(true, Some(DropZone::NewTab), cx)
+                        });
+                    });
+                    style.bg(drop_target).border_b_2().border_color(primary)
+                } else {
+                    style
+                }
+            })
             .child(
                 h_flex()
                     .id("tabs-scroll")
@@ -1915,6 +2064,24 @@ impl Workspace {
                             })
                     })),
             )
+            .when(dragging_md, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(if over_new_tab {
+                            primary
+                        } else {
+                            primary.opacity(0.18)
+                        })
+                        .text_color(if over_new_tab { primary_fg } else { primary })
+                        .child(tr!("drop.new_tab")),
+                )
+            })
             .child(
                 Button::new("new-tab")
                     .flex_none()
@@ -3098,6 +3265,9 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_window_title(window, cx);
+        if !cx.has_active_drag() && (self.dragging_markdown || self.drop_zone.is_some()) {
+            self.clear_drop_state();
+        }
         // Keyboard commands need a focused element inside the workspace; if
         // focus was lost (e.g. its element left the layout), take it back.
         if window.focused(cx).is_none() {
@@ -3141,6 +3311,17 @@ impl Render for Workspace {
                     .child(self.file_tree.clone()),
             );
         }
+        let shows_tabs = self.shows_tabs(cx);
+        let dragging_md = self.dragging_markdown;
+        let over_new_tab = dragging_md && self.drop_zone == Some(DropZone::NewTab);
+        let over_replace = dragging_md && self.drop_zone == Some(DropZone::Replace);
+        let primary = cx.theme().primary;
+        let primary_fg = cx.theme().primary_foreground;
+        let drop_target = cx.theme().drop_target;
+        let surface_bg = cx.theme().background;
+        let ws_doc_drag = cx.weak_entity();
+        let ws_strip_drag = cx.weak_entity();
+        let ws_root_drag = cx.weak_entity();
         main = main.child(
             resizable_panel()
                 .size(document_width)
@@ -3148,8 +3329,129 @@ impl Render for Workspace {
                 .child(
                     v_flex()
                         .size_full()
-                        .when(self.shows_tabs(cx), |this| this.child(self.render_tabs(cx)))
-                        .child(div().flex_1().min_h_0().child(document)),
+                        .when(shows_tabs, |this| this.child(self.render_tabs(cx)))
+                        .when(!shows_tabs && dragging_md, |this| {
+                            this.child(
+                                h_flex()
+                                    .id("tabs-drop-strip")
+                                    .h(px(34.))
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .border_b_1()
+                                    .border_color(if over_new_tab {
+                                        primary
+                                    } else {
+                                        primary.opacity(0.45)
+                                    })
+                                    .bg(if over_new_tab {
+                                        primary.opacity(0.18)
+                                    } else {
+                                        cx.theme().tab_bar
+                                    })
+                                    .on_drop(cx.listener(Self::on_drop_paths_new_tab))
+                                    .drag_over::<ExternalPaths>(move |style, paths, _, cx| {
+                                        if has_markdown_paths(paths) {
+                                            let ws = ws_strip_drag.clone();
+                                            cx.defer(move |cx| {
+                                                _ = ws.update(cx, |this, cx| {
+                                                    this.set_drop_state(
+                                                        true,
+                                                        Some(DropZone::NewTab),
+                                                        cx,
+                                                    )
+                                                });
+                                            });
+                                            style.bg(drop_target).border_b_2().border_color(primary)
+                                        } else {
+                                            style
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .px_2p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .bg(if over_new_tab {
+                                                primary
+                                            } else {
+                                                primary.opacity(0.18)
+                                            })
+                                            .text_color(if over_new_tab {
+                                                primary_fg
+                                            } else {
+                                                primary
+                                            })
+                                            .child(tr!("drop.new_tab")),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("document-drop-zone")
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .when(dragging_md, |this| {
+                                    this.border_2().border_color(if over_replace {
+                                        primary
+                                    } else {
+                                        primary.opacity(0.35)
+                                    })
+                                })
+                                .on_drop(cx.listener(Self::on_drop_paths_replace))
+                                .drag_over::<ExternalPaths>(move |style, paths, _, cx| {
+                                    if has_markdown_paths(paths) {
+                                        let ws = ws_doc_drag.clone();
+                                        cx.defer(move |cx| {
+                                            _ = ws.update(cx, |this, cx| {
+                                                this.set_drop_state(
+                                                    true,
+                                                    Some(DropZone::Replace),
+                                                    cx,
+                                                )
+                                            });
+                                        });
+                                        style.bg(drop_target).border_2().border_color(primary)
+                                    } else {
+                                        style
+                                    }
+                                })
+                                .child(document)
+                                .when(dragging_md, |this| {
+                                    this.child(
+                                        h_flex()
+                                            .absolute()
+                                            .top_3()
+                                            .left_0()
+                                            .right_0()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(primary)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .bg(if over_replace {
+                                                        primary
+                                                    } else {
+                                                        surface_bg.opacity(0.94)
+                                                    })
+                                                    .text_color(if over_replace {
+                                                        primary_fg
+                                                    } else {
+                                                        primary
+                                                    })
+                                                    .child(tr!("drop.replace_current")),
+                                            ),
+                                    )
+                                }),
+                        ),
                 ),
         );
         if show_outline {
@@ -3337,7 +3639,17 @@ impl Render for Workspace {
                 })
             }))
             .on_drop(cx.listener(Self::on_drop_paths))
-            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .drag_over::<ExternalPaths>(move |style, paths, _, cx| {
+                let has_md = has_markdown_paths(paths);
+                let ws = ws_root_drag.clone();
+                cx.defer(move |cx| {
+                    _ = ws.update(cx, |this, cx| {
+                        let next_zone = if has_md { this.drop_zone } else { None };
+                        this.set_drop_state(has_md, next_zone, cx);
+                    });
+                });
+                style.bg(cx.theme().drop_target)
+            })
             .child(self.render_title_bar(window, cx))
             .child(div().flex_1().min_h_0().overflow_hidden().child(main))
             .when(!focus_mode, |this| this.child(self.render_status_bar(cx)))
@@ -3358,6 +3670,53 @@ impl Workspace {
             self.open_paths(documents, window, cx);
         }
     }
+}
+
+/// Markdown/text paths contained in an external drag payload.
+fn markdown_paths_in(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter(|path| is_markdown_path(path))
+        .cloned()
+        .collect()
+}
+
+fn markdown_paths(paths: &ExternalPaths) -> Vec<PathBuf> {
+    markdown_paths_in(paths.paths())
+}
+
+fn has_markdown_paths(paths: &ExternalPaths) -> bool {
+    paths.paths().iter().any(|path| is_markdown_path(path))
+}
+
+/// Measure the width needed by the non-macOS top-level menu bar labels so the
+/// occluded menu container ends right after the last menu item.
+fn menu_bar_width(window: &Window, cx: &App) -> Pixels {
+    let labels = [
+        tr!("menu.file"),
+        tr!("menu.edit"),
+        tr!("menu.format"),
+        tr!("menu.view"),
+        tr!("menu.help"),
+    ];
+    let text_style = window.text_style();
+    let font_size = gpui_kit::rems(0.875).to_pixels(window.rem_size());
+    let text_system = window.text_system();
+    let mut total = px(0.);
+    for (ix, label) in labels.iter().enumerate() {
+        let run = text_style.to_run(label.len());
+        let label_w = text_system
+            .shape_line(label.clone(), font_size, &[run], None)
+            .width;
+        // `Button::small().compact()` uses `px_1p5()` on each side and `min_w_6()`.
+        total += (label_w + px(12.)).max(px(24.));
+        if ix > 0 {
+            // `AppMenuBar` separates items with `gap_x_1()`.
+            total += px(4.);
+        }
+    }
+    let _ = cx;
+    total + px(4.)
 }
 
 /// Where the last session's window was, if it still fits a display.
@@ -3695,10 +4054,32 @@ mod tests {
                         menus.right() <= title.left(),
                         "menus ({menus:?}) overlaps title ({title:?}) at width {width}"
                     );
+                    if width >= 800. {
+                        assert!(
+                            f32::from(menus.size.width) <= 260.,
+                            "menus ({menus:?}) should hug labels tightly, not leave a wide dead zone"
+                        );
+                    }
                 }
             }
             cx.update(|window, cx| window.simulate_next_frame(cx));
             cx.run_until_parked();
         }
+    }
+
+    #[test]
+    fn recognizes_markdown_paths_in_external_drop() {
+        let md = [PathBuf::from("paper.md")];
+        let img = [PathBuf::from("diagram.png")];
+        let mixed = [
+            PathBuf::from("diagram.png"),
+            PathBuf::from("notes.markdown"),
+        ];
+        assert!(!markdown_paths_in(&md).is_empty());
+        assert!(markdown_paths_in(&img).is_empty());
+        assert_eq!(
+            markdown_paths_in(&mixed),
+            vec![PathBuf::from("notes.markdown")]
+        );
     }
 }
