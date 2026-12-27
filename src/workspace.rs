@@ -14,11 +14,12 @@ use std::{
 };
 
 use gpui_kit::{
-    Anchor, App, AppContext as _, Bounds, Context, Entity, EntityId, ExternalPaths, FocusHandle,
-    Focusable, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, UniformListScrollHandle, Window, WindowBounds,
-    WindowControlArea,
+    Anchor, AnyWindowHandle, App, AppContext as _, Bounds, Context, DragMoveEvent, Entity,
+    EntityId, ExternalPaths, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, PathPromptOptions,
+    Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, WindowBounds,
+    WindowControlArea, WindowKind, WindowOptions,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, IndexPath, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
@@ -39,9 +40,9 @@ use gpui_kit::{
         tooltip::Tooltip,
         v_flex,
     },
-    div,
+    div, point,
     prelude::FluentBuilder as _,
-    px, rems, rgb, uniform_list,
+    px, rems, rgb, size, uniform_list,
 };
 
 use crate::{
@@ -102,6 +103,53 @@ enum DropZone {
     Replace,
 }
 
+/// Payload carried while dragging a tab within or out of a workspace.
+#[derive(Clone)]
+struct DraggedTab {
+    source: WeakEntity<Workspace>,
+    source_window: AnyWindowHandle,
+    doc_id: EntityId,
+    name: SharedString,
+}
+
+/// Compact pill preview drawn under the pointer while dragging a tab.
+struct DraggedTabPreview {
+    name: SharedString,
+}
+
+impl Render for DraggedTabPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .h(px(28.))
+            .max_w(px(220.))
+            .px_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.primary)
+            .bg(theme.tab_active.opacity(0.95))
+            .text_color(theme.tab_active_foreground)
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .shadow_md()
+            .child(div().truncate().child(self.name.clone()))
+    }
+}
+
+/// Given a list of length `len`, return the final index of the item at `from`
+/// when dropped before (`after == false`) or after (`after == true`) the item
+/// at `target` (both indices prior to removal).
+fn compute_insert_index(len: usize, from: usize, target: usize, after: bool) -> usize {
+    if len <= 1 || from >= len || target >= len {
+        return from.min(len.saturating_sub(1));
+    }
+    let mut insert_at = if after { target + 1 } else { target };
+    if from < insert_at {
+        insert_at -= 1;
+    }
+    insert_at.min(len - 1)
+}
+
 /// What the watcher found for one open file.
 enum DiskChange {
     Missing,
@@ -124,6 +172,7 @@ pub struct Workspace {
     app_menu_bar: Entity<AppMenuBar>,
 
     window_title: String,
+    detached: bool,
     closing: bool,
     /// Documents whose unsaved changes the user chose to discard while
     /// closing.
@@ -133,6 +182,9 @@ pub struct Workspace {
     last_session: Option<Session>,
     dragging_markdown: bool,
     drop_zone: Option<DropZone>,
+    tab_insert: Option<(EntityId, bool)>,
+    dragging_tab_detach: bool,
+    pending_tab_drag: Option<(EntityId, Point<Pixels>)>,
     _watch_task: Task<()>,
     document_subscriptions: Vec<(EntityId, Vec<Subscription>)>,
     _subscriptions: Vec<Subscription>,
@@ -148,6 +200,32 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = AppSettings::get(cx).clone();
+        let mut this = Self::build_base(app_menu_bar, false, window, cx);
+        this.restore(paths, &settings, window, cx);
+        this
+    }
+
+    /// A detached workspace hosting a single existing `doc` without loading
+    /// or overwriting the main window's session.
+    pub fn new_with_document(
+        doc: Entity<DocumentView>,
+        app_menu_bar: Entity<AppMenuBar>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::build_base(app_menu_bar, true, window, cx);
+        this.add_document(doc, true, window, cx);
+        this.focus_active(window, cx);
+        this.sync_file_tree(cx);
+        this
+    }
+
+    fn build_base(
+        app_menu_bar: Entity<AppMenuBar>,
+        detached: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let headings = cx.new(|cx| CommandState::new(window, cx));
         let file_tree = cx.new(|_| FileTree::new());
 
@@ -193,7 +271,7 @@ impl Workspace {
             }
         });
 
-        let mut this = Self {
+        Self {
             focus_handle: cx.focus_handle(),
             documents: Vec::new(),
             active: 0,
@@ -203,18 +281,20 @@ impl Workspace {
             file_tree,
             app_menu_bar,
             window_title: String::new(),
+            detached,
             closing: false,
             discarded: HashSet::new(),
             pending_disk_prompt: HashSet::new(),
             last_session: None,
             dragging_markdown: false,
             drop_zone: None,
+            tab_insert: None,
+            dragging_tab_detach: false,
+            pending_tab_drag: None,
             _watch_task: watch_task,
             document_subscriptions: Vec::new(),
             _subscriptions: subscriptions,
-        };
-        this.restore(paths, &settings, window, cx);
-        this
+        }
     }
 
     /// Reopen the last session's documents and anything recovered after a
@@ -358,6 +438,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.insert_document(doc, self.documents.len(), activate, window, cx);
+    }
+
+    fn insert_document(
+        &mut self,
+        doc: Entity<DocumentView>,
+        index: usize,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let subscriptions = vec![
             cx.observe(&doc, |_, _, cx| cx.notify()),
             cx.subscribe_in(&doc, window, |_, _, event, window, cx| match event {
@@ -368,9 +459,181 @@ impl Workspace {
         ];
         self.document_subscriptions
             .push((doc.entity_id(), subscriptions));
-        self.documents.push(doc);
+        let index = index.min(self.documents.len());
+        self.documents.insert(index, doc);
         if activate {
-            self.activate(self.documents.len() - 1, window, cx);
+            self.activate(index, window, cx);
+        } else if index <= self.active && self.documents.len() > 1 {
+            self.active += 1;
+        }
+    }
+
+    /// Remove `id` from this workspace while keeping the `DocumentView` entity
+    /// alive for transfer to another window (no cache release, no recovery
+    /// discard).
+    fn take_document(
+        &mut self,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<DocumentView>> {
+        let ix = self.document_index(id)?;
+        self.clear_tab_drag_state();
+        let doc = self.documents.remove(ix);
+        self.document_subscriptions
+            .retain(|(subscribed, _)| *subscribed != id);
+        if self.documents.is_empty() {
+            if self.detached {
+                self.closing = true;
+                window.remove_window();
+                return Some(doc);
+            }
+            let blank =
+                cx.new(|cx| DocumentView::new(String::new(), None, LineEnding::Lf, window, cx));
+            self.add_document(blank, false, window, cx);
+        }
+        if self.active > ix || self.active >= self.documents.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.activate(self.active, window, cx);
+        Some(doc)
+    }
+
+    fn reorder_tab(
+        &mut self,
+        doc_id: EntityId,
+        target_id: EntityId,
+        after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_tab_drag_state();
+        let Some(from) = self.document_index(doc_id) else {
+            return;
+        };
+        let Some(target) = self.document_index(target_id) else {
+            return;
+        };
+        let to = compute_insert_index(self.documents.len(), from, target, after);
+        if to == from {
+            cx.notify();
+            return;
+        }
+        let active_id = self.active_document().entity_id();
+        let doc = self.documents.remove(from);
+        self.documents.insert(to, doc);
+        if let Some(new_active) = self.document_index(active_id) {
+            self.active = new_active;
+        }
+        self.tab_scroll.scroll_to_item(to);
+        self.save_session(window, cx);
+        cx.notify();
+    }
+
+    fn move_tab_to_end(&mut self, doc_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(last_id) = self.documents.last().map(|doc| doc.entity_id()) {
+            self.reorder_tab(doc_id, last_id, true, window, cx);
+        } else {
+            self.clear_tab_drag_state();
+        }
+    }
+
+    fn adopt_tab(
+        &mut self,
+        drag: &DraggedTab,
+        target: Option<EntityId>,
+        after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_tab_drag_state();
+        if drag.source.entity_id() == cx.entity_id() {
+            return;
+        }
+        let doc = drag
+            .source_window
+            .update(cx, |_, src_window, cx| {
+                drag.source
+                    .update(cx, |src, cx| src.take_document(drag.doc_id, src_window, cx))
+                    .ok()
+                    .flatten()
+            })
+            .ok()
+            .flatten();
+        let Some(doc) = doc else {
+            return;
+        };
+        let insert_at = target
+            .and_then(|id| self.document_index(id))
+            .map(|ix| if after { ix + 1 } else { ix })
+            .unwrap_or(self.documents.len())
+            .min(self.documents.len());
+        self.insert_document(doc, insert_at, true, window, cx);
+    }
+
+    fn detach_tab_to_window(
+        &mut self,
+        doc_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_tab_drag_state();
+        if self.documents.len() <= 1 {
+            cx.notify();
+            return;
+        }
+        let Some(doc) = self.take_document(doc_id, window, cx) else {
+            return;
+        };
+        let bounds = match window.window_bounds() {
+            WindowBounds::Windowed(bounds)
+            | WindowBounds::Maximized(bounds)
+            | WindowBounds::Fullscreen(bounds) => bounds,
+        };
+        let new_bounds = Bounds::new(
+            point(bounds.origin.x + px(28.), bounds.origin.y + px(28.)),
+            size(
+                bounds.size.width.max(px(560.)),
+                bounds.size.height.max(px(360.)),
+            ),
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(new_bounds)),
+            window_min_size: Some(size(px(560.), px(360.))),
+            kind: WindowKind::Normal,
+            app_id: Some("dev.malgel.Malgel".into()),
+            #[cfg(target_os = "linux")]
+            window_background: gpui_kit::WindowBackgroundAppearance::Opaque,
+            #[cfg(target_os = "linux")]
+            window_decorations: Some(gpui_kit::WindowDecorations::Client),
+            ..TitleBar::window_options()
+        };
+        let result = gpui_kit::open_window(options, cx, move |new_window, cx| {
+            themes::apply(Some(new_window), cx);
+            let app_menu_bar = crate::menus::init(cx);
+            cx.new(|cx| Workspace::new_with_document(doc, app_menu_bar, new_window, cx))
+        });
+        if let Err(err) = result {
+            eprintln!("malgel: could not open detached window: {err}");
+        }
+    }
+
+    fn clear_tab_drag_state(&mut self) {
+        self.tab_insert = None;
+        self.dragging_tab_detach = false;
+        self.pending_tab_drag = None;
+    }
+
+    fn set_tab_drag_state(
+        &mut self,
+        tab_insert: Option<(EntityId, bool)>,
+        dragging_tab_detach: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_insert != tab_insert || self.dragging_tab_detach != dragging_tab_detach {
+            self.tab_insert = tab_insert;
+            self.dragging_tab_detach = dragging_tab_detach;
+            cx.notify();
         }
     }
 
@@ -384,6 +647,11 @@ impl Workspace {
             .retain(|(subscribed, _)| *subscribed != id);
         doc.update(cx, |doc, cx| doc.release_caches(Some(&mut *window), cx));
         if self.documents.is_empty() {
+            if self.detached {
+                self.closing = true;
+                window.remove_window();
+                return;
+            }
             let doc =
                 cx.new(|cx| DocumentView::new(String::new(), None, LineEnding::Lf, window, cx));
             self.add_document(doc, false, window, cx);
@@ -642,7 +910,7 @@ impl Workspace {
     /// Remember the open documents, folder and window, when anything about
     /// them changed.
     fn save_session(&mut self, window: &mut Window, cx: &mut App) {
-        if self.closing && self.last_session.is_none() {
+        if self.detached || (self.closing && self.last_session.is_none()) {
             return;
         }
         let documents = self
@@ -1456,7 +1724,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match self.active_document().read(cx).path().cloned() {
-            Some(path) => cx.reveal_path(&path),
+            Some(path) => cx.reveal_path(&document::clean_reveal_path(&path)),
             None => window.push_notification(Notification::info(tr!("reveal.save_first")), cx),
         }
     }
@@ -1902,7 +2170,7 @@ impl Workspace {
             )
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (border, tab_bar, tab_active_bg, tab_active_fg, muted_fg, list_hover, list_active) = {
             let theme = cx.theme();
             (
@@ -1921,6 +2189,9 @@ impl Workspace {
         let primary_fg = cx.theme().primary_foreground;
         let drop_target = cx.theme().drop_target;
         let ws_tab_drag = cx.weak_entity();
+        let source_window = window.window_handle();
+        let tab_insert = self.tab_insert;
+        let last_tab_id = self.documents.last().map(|doc| doc.entity_id());
         h_flex()
             .id("tabs")
             .h(px(34.))
@@ -1934,6 +2205,26 @@ impl Workspace {
             } else {
                 tab_bar
             })
+            .on_drag_move::<DraggedTab>(cx.listener(
+                move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                    let drag = event.drag(cx);
+                    let can_detach =
+                        drag.source.entity_id() != cx.entity_id() || this.documents.len() > 1;
+                    if !event.bounds.contains(&event.event.position) {
+                        this.set_tab_drag_state(None, can_detach, cx);
+                    } else if this.dragging_tab_detach {
+                        this.set_tab_drag_state(this.tab_insert, false, cx);
+                    }
+                },
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    if event.click_count == 2 {
+                        this.new_tab(&NewTab, window, cx);
+                    }
+                }),
+            )
             .on_drop(cx.listener(Self::on_drop_paths_new_tab))
             .drag_over::<ExternalPaths>(move |style, paths, _, cx| {
                 let has_md = has_markdown_paths(paths);
@@ -1959,21 +2250,50 @@ impl Workspace {
                     .gap_0p5()
                     .overflow_x_scroll()
                     .track_scroll(&self.tab_scroll)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            if event.click_count == 2 {
+                                cx.stop_propagation();
+                                this.new_tab(&NewTab, window, cx);
+                            }
+                        }),
+                    )
+                    .on_drop::<DraggedTab>(cx.listener(|this, drag: &DraggedTab, window, cx| {
+                        if drag.source.entity_id() == cx.entity_id() {
+                            this.move_tab_to_end(drag.doc_id, window, cx);
+                        } else {
+                            this.adopt_tab(drag, None, true, window, cx);
+                        }
+                    }))
                     .children(self.documents.iter().enumerate().map(|(ix, doc)| {
                         let id = doc.entity_id();
                         let (name, dirty, path) = {
                             let doc_ref = doc.read(cx);
-                            (doc_ref.name(), doc_ref.is_dirty(), doc_ref.path().cloned())
+                            (
+                                SharedString::from(doc_ref.name()),
+                                doc_ref.is_dirty(),
+                                doc_ref.path().cloned(),
+                            )
                         };
                         let active = ix == self.active;
+                        let insert_before = tab_insert == Some((id, false));
+                        let insert_after = tab_insert == Some((id, true));
                         let tooltip_path = path
                             .as_ref()
                             .map(|p| SharedString::from(p.display().to_string()));
                         let reveal = reveal_label();
                         let workspace = cx.weak_entity();
+                        let drag_payload = DraggedTab {
+                            source: workspace.clone(),
+                            source_window,
+                            doc_id: id,
+                            name: name.clone(),
+                        };
                         h_flex()
                             .id(("tab", id.as_u64()))
                             .group("tab")
+                            .relative()
                             .h(px(28.))
                             .max_w(px(220.))
                             .flex_none()
@@ -1992,11 +2312,60 @@ impl Workspace {
                                 this.text_color(muted_fg)
                                     .hover(move |style| style.bg(list_hover))
                             })
+                            .when(insert_before, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top(px(4.))
+                                        .bottom(px(4.))
+                                        .w(px(2.))
+                                        .rounded_full()
+                                        .bg(primary),
+                                )
+                            })
+                            .when(insert_after, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .right_0()
+                                        .top(px(4.))
+                                        .bottom(px(4.))
+                                        .w(px(2.))
+                                        .rounded_full()
+                                        .bg(primary),
+                                )
+                            })
                             .when_some(tooltip_path, |this, path| {
                                 this.tooltip(move |window, cx| {
                                     Tooltip::new(path.clone()).build(window, cx)
                                 })
                             })
+                            .on_drag(drag_payload, |drag, _, _, cx| {
+                                cx.new(|_| DraggedTabPreview {
+                                    name: drag.name.clone(),
+                                })
+                            })
+                            .on_drag_move::<DraggedTab>(cx.listener(
+                                move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                                    if event.bounds.contains(&event.event.position) {
+                                        let after =
+                                            event.event.position.x >= event.bounds.center().x;
+                                        this.set_tab_drag_state(Some((id, after)), false, cx);
+                                    }
+                                },
+                            ))
+                            .on_drop::<DraggedTab>(cx.listener(
+                                move |this, drag: &DraggedTab, window, cx| {
+                                    let after =
+                                        this.tab_insert.is_some_and(|(tid, a)| tid == id && a);
+                                    if drag.source.entity_id() == cx.entity_id() {
+                                        this.reorder_tab(drag.doc_id, id, after, window, cx);
+                                    } else {
+                                        this.adopt_tab(drag, Some(id), after, window, cx);
+                                    }
+                                },
+                            ))
                             .child(div().truncate().child(name))
                             .child(
                                 div()
@@ -2030,8 +2399,13 @@ impl Workspace {
                             )
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.activate_document(id, window, cx);
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    if event.click_count == 2 {
+                                        cx.stop_propagation();
+                                        this.request_close_tab(id, window, cx);
+                                    } else {
+                                        this.activate_document(id, window, cx);
+                                    }
                                 }),
                             )
                             .on_mouse_down(
@@ -2057,12 +2431,39 @@ impl Workspace {
                                         .disabled(!has_path)
                                         .on_click(move |_, _, cx| {
                                             if let Some(path) = &reveal_path {
-                                                cx.reveal_path(path);
+                                                cx.reveal_path(&document::clean_reveal_path(path));
                                             }
                                         }),
                                 )
                             })
-                    })),
+                    }))
+                    .child(
+                        div()
+                            .id("tabs-drop-tail")
+                            .flex_1()
+                            .min_w(px(8.))
+                            .h_full()
+                            .on_drag_move::<DraggedTab>(cx.listener(
+                                move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                                    if event.bounds.contains(&event.event.position) {
+                                        this.set_tab_drag_state(
+                                            last_tab_id.map(|id| (id, true)),
+                                            false,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ))
+                            .on_drop::<DraggedTab>(cx.listener(
+                                |this, drag: &DraggedTab, window, cx| {
+                                    if drag.source.entity_id() == cx.entity_id() {
+                                        this.move_tab_to_end(drag.doc_id, window, cx);
+                                    } else {
+                                        this.adopt_tab(drag, None, true, window, cx);
+                                    }
+                                },
+                            )),
+                    ),
             )
             .when(dragging_md, |this| {
                 this.child(
@@ -3265,8 +3666,14 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_window_title(window, cx);
-        if !cx.has_active_drag() && (self.dragging_markdown || self.drop_zone.is_some()) {
-            self.clear_drop_state();
+        if !cx.has_active_drag() {
+            if self.dragging_markdown || self.drop_zone.is_some() {
+                self.clear_drop_state();
+            }
+            if self.tab_insert.is_some() || self.dragging_tab_detach {
+                self.tab_insert = None;
+                self.dragging_tab_detach = false;
+            }
         }
         // Keyboard commands need a focused element inside the workspace; if
         // focus was lost (e.g. its element left the layout), take it back.
@@ -3313,6 +3720,7 @@ impl Render for Workspace {
         }
         let shows_tabs = self.shows_tabs(cx);
         let dragging_md = self.dragging_markdown;
+        let dragging_tab_detach = self.dragging_tab_detach;
         let over_new_tab = dragging_md && self.drop_zone == Some(DropZone::NewTab);
         let over_replace = dragging_md && self.drop_zone == Some(DropZone::Replace);
         let primary = cx.theme().primary;
@@ -3329,7 +3737,7 @@ impl Render for Workspace {
                 .child(
                     v_flex()
                         .size_full()
-                        .when(shows_tabs, |this| this.child(self.render_tabs(cx)))
+                        .when(shows_tabs, |this| this.child(self.render_tabs(window, cx)))
                         .when(!shows_tabs && dragging_md, |this| {
                             this.child(
                                 h_flex()
@@ -3394,13 +3802,35 @@ impl Render for Workspace {
                                 .relative()
                                 .flex_1()
                                 .min_h_0()
-                                .when(dragging_md, |this| {
-                                    this.border_2().border_color(if over_replace {
-                                        primary
-                                    } else {
-                                        primary.opacity(0.35)
-                                    })
+                                .when(dragging_md || dragging_tab_detach, |this| {
+                                    this.border_2().border_color(
+                                        if over_replace || dragging_tab_detach {
+                                            primary
+                                        } else {
+                                            primary.opacity(0.35)
+                                        },
+                                    )
                                 })
+                                .on_drag_move::<DraggedTab>(cx.listener(
+                                    |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                                        if event.bounds.contains(&event.event.position) {
+                                            let drag = event.drag(cx);
+                                            let can_detach = drag.source.entity_id()
+                                                != cx.entity_id()
+                                                || this.documents.len() > 1;
+                                            this.set_tab_drag_state(None, can_detach, cx);
+                                        }
+                                    },
+                                ))
+                                .on_drop::<DraggedTab>(cx.listener(
+                                    |this, drag: &DraggedTab, window, cx| {
+                                        if drag.source.entity_id() == cx.entity_id() {
+                                            this.detach_tab_to_window(drag.doc_id, window, cx);
+                                        } else {
+                                            this.adopt_tab(drag, None, true, window, cx);
+                                        }
+                                    },
+                                ))
                                 .on_drop(cx.listener(Self::on_drop_paths_replace))
                                 .drag_over::<ExternalPaths>(move |style, paths, _, cx| {
                                     if has_markdown_paths(paths) {
@@ -3448,6 +3878,29 @@ impl Render for Workspace {
                                                         primary
                                                     })
                                                     .child(tr!("drop.replace_current")),
+                                            ),
+                                    )
+                                })
+                                .when(dragging_tab_detach && !dragging_md, |this| {
+                                    this.child(
+                                        h_flex()
+                                            .absolute()
+                                            .top_3()
+                                            .left_0()
+                                            .right_0()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .border_1()
+                                                    .border_color(primary)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .bg(primary)
+                                                    .text_color(primary_fg)
+                                                    .child(tr!("tabs.drop_detach")),
                                             ),
                                     )
                                 }),
@@ -3637,6 +4090,44 @@ impl Render for Workspace {
                 this.with_active(window, cx, |doc, window, cx| {
                     doc.block(format::Block::TaskList, window, cx)
                 })
+            }))
+            .on_drag_move::<DraggedTab>(cx.listener(
+                |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
+                    if event.drag(cx).source.entity_id() == cx.entity_id() {
+                        this.pending_tab_drag = Some((event.drag(cx).doc_id, event.event.position));
+                    }
+                },
+            ))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    let pos = event.position;
+                    let viewport = window.viewport_size();
+                    let outside = pos.x < px(0.)
+                        || pos.y < px(0.)
+                        || pos.x > viewport.width
+                        || pos.y > viewport.height;
+                    if outside && this.pending_tab_drag.is_some() {
+                        cx.defer_in(window, |this, window, cx| {
+                            if let Some((doc_id, _)) = this.pending_tab_drag.take() {
+                                this.tab_insert = None;
+                                this.dragging_tab_detach = false;
+                                if this.documents.len() > 1 {
+                                    this.detach_tab_to_window(doc_id, window, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }
+                }),
+            )
+            .on_drop::<DraggedTab>(cx.listener(|this, drag: &DraggedTab, window, cx| {
+                if drag.source.entity_id() == cx.entity_id() {
+                    this.detach_tab_to_window(drag.doc_id, window, cx);
+                } else {
+                    this.adopt_tab(drag, None, true, window, cx);
+                }
             }))
             .on_drop(cx.listener(Self::on_drop_paths))
             .drag_over::<ExternalPaths>(move |style, paths, _, cx| {
@@ -4081,5 +4572,108 @@ mod tests {
             markdown_paths_in(&mixed),
             vec![PathBuf::from("notes.markdown")]
         );
+    }
+
+    #[test]
+    fn compute_insert_index_handles_forward_and_backward_moves() {
+        assert_eq!(compute_insert_index(3, 0, 1, false), 0);
+        assert_eq!(compute_insert_index(3, 0, 1, true), 1);
+        assert_eq!(compute_insert_index(3, 0, 2, true), 2);
+        assert_eq!(compute_insert_index(3, 2, 0, false), 0);
+        assert_eq!(compute_insert_index(3, 2, 0, true), 1);
+        assert_eq!(compute_insert_index(3, 1, 1, false), 1);
+        assert_eq!(compute_insert_index(3, 1, 1, true), 1);
+    }
+
+    #[gpui_kit::test]
+    fn reorder_tab_moves_and_tracks_active(cx: &mut gpui_kit::TestAppContext) {
+        let (workspace, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        tabs: true,
+                        focus_mode: false,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                let menu_bar = crate::menus::init(cx);
+                Workspace::new(Vec::new(), menu_bar, window, cx)
+            })
+        };
+
+        cx.update(|window, cx| {
+            let b = cx.new(|cx| DocumentView::new("# B".into(), None, LineEnding::Lf, window, cx));
+            let c = cx.new(|cx| DocumentView::new("# C".into(), None, LineEnding::Lf, window, cx));
+            let (id_a, id_b, id_c) = {
+                let a = workspace.read(cx).documents[0].entity_id();
+                (a, b.entity_id(), c.entity_id())
+            };
+            workspace.update(cx, |ws, cx| {
+                ws.add_document(b, true, window, cx);
+                ws.add_document(c, false, window, cx);
+                assert_eq!(ws.active_document().entity_id(), id_b);
+                // Move A after C -> [B, C, A], active stays B (index 0).
+                ws.reorder_tab(id_a, id_c, true, window, cx);
+                let order: Vec<_> = ws.documents.iter().map(|d| d.entity_id()).collect();
+                assert_eq!(order, vec![id_b, id_c, id_a]);
+                assert_eq!(ws.active_document().entity_id(), id_b);
+                assert_eq!(ws.active, 0);
+                // Move A before B -> [A, B, C], active stays B (index 1).
+                ws.reorder_tab(id_a, id_b, false, window, cx);
+                let order: Vec<_> = ws.documents.iter().map(|d| d.entity_id()).collect();
+                assert_eq!(order, vec![id_a, id_b, id_c]);
+                assert_eq!(ws.active_document().entity_id(), id_b);
+                assert_eq!(ws.active, 1);
+                // Move C after A -> [A, C, B], active stays B (index 2).
+                ws.reorder_tab(id_c, id_a, true, window, cx);
+                let order: Vec<_> = ws.documents.iter().map(|d| d.entity_id()).collect();
+                assert_eq!(order, vec![id_a, id_c, id_b]);
+                assert_eq!(ws.active_document().entity_id(), id_b);
+                assert_eq!(ws.active, 2);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn take_document_preserves_entity_and_keeps_valid_active(cx: &mut gpui_kit::TestAppContext) {
+        let (workspace, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        tabs: true,
+                        focus_mode: false,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                let menu_bar = crate::menus::init(cx);
+                Workspace::new(Vec::new(), menu_bar, window, cx)
+            })
+        };
+
+        cx.update(|window, cx| {
+            let b = cx.new(|cx| {
+                DocumentView::new("# Keep Alive".into(), None, LineEnding::Lf, window, cx)
+            });
+            let id_a = workspace.read(cx).documents[0].entity_id();
+            let id_b = b.entity_id();
+            let taken = workspace.update(cx, |ws, cx| {
+                ws.add_document(b, true, window, cx);
+                let taken = ws.take_document(id_b, window, cx).expect("taken doc");
+                assert_eq!(taken.entity_id(), id_b);
+                assert_eq!(ws.documents.len(), 1);
+                assert_eq!(ws.active, 0);
+                assert_eq!(ws.active_document().entity_id(), id_a);
+                taken
+            });
+            assert_eq!(taken.read(cx).source().as_ref(), "# Keep Alive");
+        });
     }
 }

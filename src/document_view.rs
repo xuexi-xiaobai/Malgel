@@ -17,6 +17,7 @@ use gpui_kit::{
     IntoElement, KeyDownEvent, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString,
     Styled as _, Subscription, Task, Window,
+    assets::IconName,
     base::{
         GlobalState, TextView, TextViewState,
         actions::{SelectDown, SelectLeft, SelectRight, SelectUp},
@@ -25,11 +26,11 @@ use gpui_kit::{
     },
     canvas,
     component::{
-        ActiveTheme as _, ElementExt as _, RopeExt as _, Theme,
+        ActiveTheme as _, ElementExt as _, Icon, RopeExt as _, Theme,
         clipboard::Clipboard,
         input::{
-            Backspace, Copy, Cut, Delete, Editor, EditorState, Enter, IndentInline, InputEvent,
-            InputState, MoveDown, MoveEnd, MoveHome, MoveLeft, MoveRight, MoveToEnd,
+            Backspace, Copy, Cut, Delete, Editor, EditorState, Enter, Escape, IndentInline,
+            InputEvent, InputState, MoveDown, MoveEnd, MoveHome, MoveLeft, MoveRight, MoveToEnd,
             MoveToEndOfLine, MoveToNextWord, MoveToPreviousWord, MoveToStart, MoveToStartOfLine,
             MoveUp, OutdentInline, Paste, Redo, Replace, Search, SelectAll, SelectToEnd,
             SelectToEndOfLine, SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStart,
@@ -272,6 +273,27 @@ struct ColumnDrag {
     current_rems: f32,
 }
 
+/// Active middle-mouse button vertical auto-scroll session.
+struct AutoScroll {
+    origin: Point<Pixels>,
+    cursor: Point<Pixels>,
+    target: ScrollDriver,
+    last_tick: Instant,
+    _task: Task<()>,
+}
+
+/// Vertical auto-scroll speed in pixels/second for pointer displacement `dy`
+/// from the anchor point (positive scrolls down).
+fn auto_scroll_velocity(dy: f32) -> f32 {
+    let abs_dy = dy.abs();
+    if abs_dy < 10.0 {
+        return 0.0;
+    }
+    let excess = abs_dy - 10.0;
+    let speed = (excess * 4.0 + excess * excess * 0.06).min(3000.0);
+    dy.signum() * speed
+}
+
 pub struct DocumentView {
     editor: Entity<EditorState>,
     preview: Entity<TextViewState>,
@@ -374,6 +396,10 @@ pub struct DocumentView {
     preview_width: Pixels,
     /// In-flight symmetric text-column width drag (persisted on mouse release).
     column_drag: Option<ColumnDrag>,
+    /// Active middle-mouse vertical auto-scroll state.
+    auto_scroll: Option<AutoScroll>,
+    /// Last painted window-coordinate origin of this view's outer container.
+    container_origin: Point<Pixels>,
     /// Lazily initialized read-only find bar for Preview and Live Preview modes.
     preview_find: Option<find::PreviewFind>,
     last_layout: Layout,
@@ -529,6 +555,8 @@ impl DocumentView {
             editor_width: px(0.),
             preview_width: px(0.),
             column_drag: None,
+            auto_scroll: None,
+            container_origin: point(px(0.), px(0.)),
             preview_find: None,
             last_layout: if settings.focus_mode {
                 Layout::Editor
@@ -918,6 +946,7 @@ impl DocumentView {
     /// Release extension cycle roots and retained find snapshots before the
     /// document is dropped.
     pub fn release_caches(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        self.auto_scroll = None;
         self.extension_roots.release_caches(window, cx);
         if let Some(find) = self.preview_find.as_mut() {
             if !find.open {
@@ -1181,6 +1210,7 @@ impl DocumentView {
         if effective_layout != self.last_layout {
             self.last_layout = effective_layout;
             self.column_drag = None;
+            self.stop_auto_scroll(cx);
         }
         if Self::shows_editor(cx) {
             self.close_preview_find(false, window, cx);
@@ -3652,6 +3682,15 @@ impl DocumentView {
             .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, _| {
                 this.set_scroll_driver(ScrollDriver::Editor)
             }))
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Middle
+                    && this.auto_scroll.is_none()
+                    && this.column_drag.is_none()
+                {
+                    this.start_auto_scroll(event.position, ScrollDriver::Editor, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .capture_action(cx.listener(|this, action: &Enter, window, cx| {
                 if !action.secondary
                     && !action.shift
@@ -3756,6 +3795,18 @@ impl DocumentView {
             .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, _| {
                 this.set_scroll_driver(ScrollDriver::Preview)
             }))
+            .capture_any_mouse_down(
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if event.button == MouseButton::Middle
+                        && this.auto_scroll.is_none()
+                        && this.column_drag.is_none()
+                        && !is_empty
+                    {
+                        this.start_auto_scroll(event.position, ScrollDriver::Preview, window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 this.set_scroll_driver(ScrollDriver::Preview);
                 let list = this.preview.read(cx).list_state().clone();
@@ -4615,6 +4666,143 @@ impl DocumentView {
         .inset_0()
     }
 
+    fn start_auto_scroll(
+        &mut self,
+        origin: Point<Pixels>,
+        target: ScrollDriver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_scroll_driver(target);
+        let executor = cx.background_executor().clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                executor.timer(Duration::from_millis(16)).await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.auto_scroll.is_none() {
+                            return false;
+                        }
+                        this.tick_auto_scroll(cx);
+                        this.auto_scroll.is_some()
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self.auto_scroll = Some(AutoScroll {
+            origin,
+            cursor: origin,
+            target,
+            last_tick: Instant::now(),
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    fn stop_auto_scroll(&mut self, cx: &mut Context<Self>) {
+        if self.auto_scroll.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn tick_auto_scroll(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let (target, step) = {
+            let Some(state) = self.auto_scroll.as_mut() else {
+                return;
+            };
+            let dt = now
+                .saturating_duration_since(state.last_tick)
+                .as_secs_f32()
+                .clamp(0.0, 0.05);
+            state.last_tick = now;
+            let dy = f32::from(state.cursor.y - state.origin.y);
+            (state.target, auto_scroll_velocity(dy) * dt)
+        };
+        if step.abs() < 0.05 {
+            return;
+        }
+        match target {
+            ScrollDriver::Editor => {
+                self.editor.update(cx, |editor, cx| {
+                    let offset = editor.scroll_offset();
+                    let next_y = (offset.y - px(step)).min(px(0.));
+                    editor.set_scroll_offset(point(offset.x, next_y), cx);
+                });
+            }
+            ScrollDriver::Preview => {
+                let list = self.preview.read(cx).list_state().clone();
+                list.scroll_by(px(step));
+                self.preview.update(cx, |_, cx| cx.notify());
+            }
+        }
+    }
+
+    /// Anchor badge and vertical-resize cursor hint shown during auto-scroll.
+    fn render_auto_scroll_overlay(&self, origin: Point<Pixels>, cx: &App) -> impl IntoElement {
+        let local = point(
+            origin.x - self.container_origin.x,
+            origin.y - self.container_origin.y,
+        );
+        let fg = cx.theme().foreground;
+        div().absolute().inset_0().cursor_ns_resize().child(
+            div()
+                .absolute()
+                .left(local.x - px(13.))
+                .top(local.y - px(13.))
+                .w(px(26.))
+                .h(px(26.))
+                .rounded_full()
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background.opacity(0.92))
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(IconName::ChevronUp).size(px(9.)).text_color(fg))
+                .child(div().w(px(3.)).h(px(3.)).rounded_full().bg(fg))
+                .child(Icon::new(IconName::ChevronDown).size(px(9.)).text_color(fg)),
+        )
+    }
+
+    /// Window-level pointer tracking and outside-click dismissal for auto-scroll.
+    fn render_auto_scroll_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let document = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let move_doc = document.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if !phase.capture() {
+                        return;
+                    }
+                    let pos = event.position;
+                    _ = move_doc.update(cx, |this, _| {
+                        if let Some(state) = this.auto_scroll.as_mut() {
+                            state.cursor = pos;
+                        }
+                    });
+                });
+                let down_doc = document.clone();
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+                    if !phase.capture() {
+                        return;
+                    }
+                    _ = down_doc.update(cx, |this, cx| {
+                        this.stop_auto_scroll(cx);
+                    });
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
     /// A pane fills the view unless the editor and preview share it, in
     /// which case its last measured width is used.
     fn pane_width(&self, measured: Pixels, window: &Window, cx: &App) -> Pixels {
@@ -4673,9 +4861,22 @@ impl Render for DocumentView {
                 )
                 .into_any_element(),
         };
+        let document = cx.weak_entity();
         div()
             .relative()
             .size_full()
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                if this.auto_scroll.is_some() {
+                    this.stop_auto_scroll(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                if this.auto_scroll.is_some() {
+                    this.stop_auto_scroll(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(body)
             .when_some(
                 self.preview_find
@@ -4685,6 +4886,25 @@ impl Render for DocumentView {
             )
             .when(self.column_drag.is_some(), |this| {
                 this.child(self.render_column_drag_tracker(cx))
+            })
+            .when_some(self.auto_scroll.as_ref(), |this, state| {
+                this.child(self.render_auto_scroll_overlay(state.origin, cx))
+                    .child(self.render_auto_scroll_tracker(cx))
+            })
+            .on_prepaint(move |bounds, _, cx| {
+                let origin = bounds.origin;
+                cx.defer(move |cx| {
+                    _ = document.update(cx, |this, cx| {
+                        let moved = (this.container_origin.x - origin.x).abs() >= px(0.5)
+                            || (this.container_origin.y - origin.y).abs() >= px(0.5);
+                        if moved {
+                            this.container_origin = origin;
+                            if this.auto_scroll.is_some() {
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
             })
             .into_any_element()
     }
@@ -4906,6 +5126,29 @@ mod tests {
     fn links_use_forward_slashes() {
         let path = Path::new("assets").join("shots").join("a b.png");
         assert_eq!(link_path(&path), "assets/shots/a b.png");
+    }
+
+    #[test]
+    fn auto_scroll_velocity_deadzone_symmetry_and_cap() {
+        assert_eq!(auto_scroll_velocity(0.0), 0.0);
+        assert_eq!(auto_scroll_velocity(9.9), 0.0);
+        assert_eq!(auto_scroll_velocity(-9.9), 0.0);
+
+        let v20 = auto_scroll_velocity(20.0);
+        let v100 = auto_scroll_velocity(100.0);
+        let v500 = auto_scroll_velocity(500.0);
+
+        assert!((v20 - 46.0).abs() < 1e-4);
+        assert!((v100 - 846.0).abs() < 1e-4);
+        assert_eq!(v500, 3000.0);
+
+        assert_eq!(auto_scroll_velocity(-20.0), -v20);
+        assert_eq!(auto_scroll_velocity(-100.0), -v100);
+        assert_eq!(auto_scroll_velocity(-500.0), -v500);
+
+        assert!(0.0 < v20 && v20 < v100 && v100 < v500);
+        assert!(v500 <= 3000.0);
+        assert!(auto_scroll_velocity(-500.0).abs() <= 3000.0);
     }
 
     #[test]

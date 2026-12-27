@@ -1449,6 +1449,12 @@ tabs.close:
   es: "Cerrar pestaña"
   zh-CN: "关闭标签页"
   ja: "タブを閉じる"
+tabs.drop_detach:
+  en: "Drop to open in new window"
+  fr: "Déposez pour ouvrir dans une nouvelle fenêtre"
+  es: "Suelta para abrir en una ventana nueva"
+  zh-CN: "松开以分离为新窗口"
+  ja: "ドロップして新しいウィンドウで開く"
 tabs.new:
   en: "New document"
   fr: "Nouveau document"
