@@ -583,30 +583,69 @@ fn needs_full_system_fonts(body: &str) -> bool {
                 | '\u{FE00}'..='\u{FE0F}' // Variation Selectors
                 | '\u{FF00}'..='\u{FFEF}' // Halfwidth and Fullwidth Forms
                 | '\u{1D400}'..='\u{1D7FF}' // Mathematical Alphanumeric Symbols
-                | '\u{1F300}'..='\u{1FAFF}' // Emoji
         )
     })
 }
 
-fn select_font_set(body: &str) -> &'static typst_world::FontSet {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FontTier {
+    Bundled,
+    Preview,
+    Document,
+}
+
+fn classify_font_set(body: &str) -> FontTier {
     if body.is_ascii() {
-        &typst_world::BUNDLED_FONTS
+        FontTier::Bundled
     } else if !needs_full_system_fonts(body) {
-        &typst_world::PREVIEW_FONTS
+        FontTier::Preview
     } else {
-        &typst_world::DOCUMENT_FONTS
+        FontTier::Document
+    }
+}
+
+#[cfg(test)]
+fn select_font_set(body: &str) -> &'static typst_world::FontSet {
+    match classify_font_set(body) {
+        FontTier::Bundled => &typst_world::BUNDLED_FONTS,
+        FontTier::Preview => &typst_world::PREVIEW_FONTS,
+        FontTier::Document => &typst_world::DOCUMENT_FONTS,
     }
 }
 
 fn typeset(body: &str, font_size: f32, color: &str) -> Result<Page, String> {
-    let source = format!(
-        "#set page(width: auto, height: auto, margin: 0pt, fill: none)\n\
-         #set text(size: {font_size}pt, fill: rgb(\"{color}\"), top-edge: \"bounds\", bottom-edge: \"bounds\")\n\
-         #set math.equation(numbering: none)\n\
-         {body}\n"
-    );
+    let tier = classify_font_set(body);
+    let (fonts, source) = match tier {
+        FontTier::Preview => {
+            let source = format!(
+                "#set page(width: auto, height: auto, margin: 0pt, fill: none)\n\
+                 #set text(font: (\"Libertinus Serif\", \"{}\", \"{}\"), size: {font_size}pt, fill: rgb(\"{color}\"), top-edge: \"bounds\", bottom-edge: \"bounds\")\n\
+                 #show math.equation: set text(font: (\"New Computer Modern Math\", \"{}\", \"{}\"))\n\
+                 #set math.equation(numbering: none)\n\
+                 {body}\n",
+                typst_world::PRIMARY_CJK_FONT,
+                typst_world::PRIMARY_SYMBOL_FONT,
+                typst_world::PRIMARY_CJK_FONT,
+                typst_world::PRIMARY_SYMBOL_FONT,
+            );
+            (&*typst_world::PREVIEW_FONTS, source)
+        }
+        FontTier::Bundled | FontTier::Document => {
+            let fonts = match tier {
+                FontTier::Bundled => &*typst_world::BUNDLED_FONTS,
+                FontTier::Document => &*typst_world::DOCUMENT_FONTS,
+                FontTier::Preview => unreachable!(),
+            };
+            let source = format!(
+                "#set page(width: auto, height: auto, margin: 0pt, fill: none)\n\
+                 #set text(size: {font_size}pt, fill: rgb(\"{color}\"), top-edge: \"bounds\", bottom-edge: \"bounds\")\n\
+                 #set math.equation(numbering: none)\n\
+                 {body}\n"
+            );
+            (fonts, source)
+        }
+    };
 
-    let fonts = select_font_set(body);
     let document = typst_world::compile(source, VirtualFiles::new(), fonts)
         .map_err(|error| format!("Couldn’t typeset the formula: {error}."))?;
     document
@@ -989,7 +1028,8 @@ mod tests {
             r"\sum_{i=1}^n \frac{1}{i^2}",
             "∀x ∈ ℝ, ∑ α_i ≥ β_j → ∞, ′ — – … · × ÷ ± ⟨x, y⟩ ‖v‖ ℕ ≠ ≤",
             r#"\text{"总成本"} = C_0，。、（一般群体）"#,
-            r#"\text{"ok 👍 🎉"}"#,
+            "（一般群体）",
+            "、为至",
         ] {
             assert!(
                 !needs_full_system_fonts(preview_ok),
@@ -998,11 +1038,13 @@ mod tests {
         }
 
         for rare_script in [
-            "\u{0627}", // Arabic
-            "\u{05D0}", // Hebrew
-            "\u{AC00}", // Hangul
-            "\u{3042}", // Hiragana
-            "\u{0905}", // Devanagari
+            "\u{0627}",  // Arabic
+            "\u{05D0}",  // Hebrew
+            "\u{AC00}",  // Hangul
+            "\u{3042}",  // Hiragana
+            "\u{0905}",  // Devanagari
+            "\u{1F600}", // Emoji
+            r#"\text{"ok 👍 🎉"}"#,
         ] {
             assert!(
                 needs_full_system_fonts(rare_script),

@@ -507,6 +507,18 @@ image.save_first:
   es: "Guarda primero el documento para que las imágenes se puedan guardar junto a él."
   zh-CN: "请先保存文档，以便将图片存放在它旁边。"
   ja: "画像を隣に保存できるように、まず書類を保存してください。"
+large_doc.notice:
+  en: "Large document — preview and syntax highlighting paused to save memory."
+  fr: "Document volumineux — aperçu et coloration syntaxique en pause pour économiser la mémoire."
+  es: "Documento grande: vista previa y resaltado de sintaxis en pausa para ahorrar memoria."
+  zh-CN: "大文档——已暂停预览和语法高亮以节省内存。"
+  ja: "大きなドキュメントのため、メモリ節約のためプレビューと構文強調を一時停止しています。"
+large_doc.render_preview:
+  en: "Render preview anyway"
+  fr: "Afficher l’aperçu quand même"
+  es: "Mostrar vista previa de todos modos"
+  zh-CN: "仍然渲染预览"
+  ja: "それでもプレビューを表示"
 links.no_heading:
   en: "“%{name}” has no heading “#%{anchor}”."
   fr: "« %{name} » n’a pas de titre « #%{anchor} »."

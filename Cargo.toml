@@ -71,6 +71,8 @@ rust-i18n = "4.2"
 resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 # System fonts give exported PDFs coverage the bundled fonts lack (CJK, emoji).
 fontdb = "0.23"
+# Zero-copy read-only mapping for system font files.
+memmap2 = "0.9"
 # Files deleted from the sidebar go to the system's trash, to be restored.
 trash = "5"
 # The system locale: the interface's language by default, and A4 or US
@@ -132,3 +134,8 @@ lto = false
 codegen-units = 16
 incremental = true
 strip = false
+
+# Local patch removing eager `ListState::measure_all()` in gpui-base's TextView
+# so large documents with many figures/formulas do not decode off-screen items.
+[patch.crates-io]
+gpui-base = { path = "vendor/gpui-base" }

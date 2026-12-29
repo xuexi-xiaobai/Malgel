@@ -6,16 +6,423 @@
 //! and `data:` URLs are decoded once and cached.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock, Weak},
+    task::{Context, Poll},
+    time::UNIX_EPOCH,
 };
 
-use gpui_kit::{Image, ImageFormat, ImageSource, SharedUri};
+use futures::channel::oneshot;
+
+use gpui_kit::{
+    App, Asset, Image, ImageCacheError, ImageFormat, ImageSource, RenderImage, SharedUri, Window,
+};
+use image::imageops::FilterType;
 
 use crate::analysis::content_hash;
 
+/// Maximum edge length (pixels) for decoded local preview images.
+/// Matches a wide readable column on high-DPI displays without keeping
+/// multi-thousand-pixel print figures resident in RAM.
+const MAX_IMAGE_EDGE: u32 = 1400;
+/// Maximum total pixels for a decoded local preview image (~3.0 MiB BGRA).
+const MAX_IMAGE_PIXELS: u64 = 786_432;
+/// Maximum number of local preview images read and decoded concurrently so
+/// opening a paper with many print-resolution figures does not spike peak RAM.
+const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
+
+struct SemaphoreState {
+    in_flight: usize,
+    next_id: u64,
+    waiters: VecDeque<(u64, oneshot::Sender<()>)>,
+}
+
+struct DecodeSemaphore {
+    max_concurrent: usize,
+    state: Mutex<SemaphoreState>,
+}
+
+impl DecodeSemaphore {
+    fn new(max_concurrent: usize) -> Self {
+        Self {
+            max_concurrent: max_concurrent.max(1),
+            state: Mutex::new(SemaphoreState {
+                in_flight: 0,
+                next_id: 0,
+                waiters: VecDeque::new(),
+            }),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> AcquirePermit {
+        let mut state = self.state.lock().expect("decode semaphore poisoned");
+        if state.in_flight < self.max_concurrent {
+            state.in_flight += 1;
+            return AcquirePermit {
+                sem: self.clone(),
+                waiter_id: None,
+                rx: None,
+                completed: true,
+                immediate: true,
+            };
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let (tx, rx) = oneshot::channel();
+        state.waiters.push_back((id, tx));
+        AcquirePermit {
+            sem: self.clone(),
+            waiter_id: Some(id),
+            rx: Some(rx),
+            completed: false,
+            immediate: false,
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().expect("decode semaphore poisoned");
+        Self::release_locked(&mut state);
+    }
+
+    fn release_locked(state: &mut SemaphoreState) {
+        while let Some((_, tx)) = state.waiters.pop_front() {
+            // Keep `in_flight` unchanged while transferring the permit to a live waiter.
+            if tx.send(()).is_ok() {
+                return;
+            }
+        }
+        state.in_flight = state.in_flight.saturating_sub(1);
+    }
+}
+
+struct AcquirePermit {
+    sem: Arc<DecodeSemaphore>,
+    waiter_id: Option<u64>,
+    rx: Option<oneshot::Receiver<()>>,
+    completed: bool,
+    immediate: bool,
+}
+
+impl Future for AcquirePermit {
+    type Output = DecodePermit;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.immediate {
+            self.immediate = false;
+            return Poll::Ready(DecodePermit(self.sem.clone()));
+        }
+        let rx = self.rx.as_mut().expect("AcquirePermit polled after ready");
+        match Pin::new(rx).poll(cx) {
+            Poll::Ready(Ok(())) => {
+                self.completed = true;
+                self.rx = None;
+                self.waiter_id = None;
+                Poll::Ready(DecodePermit(self.sem.clone()))
+            }
+            Poll::Ready(Err(_)) => {
+                // Should not happen while we hold `sem`; avoid leaking a permit.
+                self.completed = true;
+                self.rx = None;
+                self.waiter_id = None;
+                Poll::Ready(DecodePermit(self.sem.clone()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for AcquirePermit {
+    fn drop(&mut self) {
+        if self.completed {
+            if self.immediate {
+                // Immediate permit acquired synchronously but future dropped before poll.
+                self.sem.release();
+            }
+            return;
+        }
+        let Some(id) = self.waiter_id.take() else {
+            return;
+        };
+        // Hold the semaphore lock before `self.rx` drops so `release_locked`
+        // cannot observe a half-dropped waiter and double-release a slot.
+        let mut state = self.sem.state.lock().expect("decode semaphore poisoned");
+        if let Some(pos) = state.waiters.iter().position(|(wid, _)| *wid == id) {
+            state.waiters.remove(pos);
+        } else {
+            // `release_locked` already popped us and transferred a permit.
+            DecodeSemaphore::release_locked(&mut state);
+        }
+    }
+}
+
+struct DecodePermit(Arc<DecodeSemaphore>);
+
+impl Drop for DecodePermit {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+fn image_decode_semaphore() -> &'static Arc<DecodeSemaphore> {
+    static SEM: OnceLock<Arc<DecodeSemaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(DecodeSemaphore::new(MAX_CONCURRENT_IMAGE_DECODES)))
+}
+
+/// Key uniquely identifying a local image file revision on disk.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LocalImageKey {
+    path: PathBuf,
+    len: u64,
+    modified_ns: u128,
+}
+
+impl LocalImageKey {
+    fn from_path(path: PathBuf) -> Option<Self> {
+        let meta = std::fs::metadata(&path).ok()?;
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        Some(Self {
+            path,
+            len: meta.len(),
+            modified_ns,
+        })
+    }
+}
+
+struct TrackedLocalImage {
+    refs: usize,
+    render_image: Option<Weak<RenderImage>>,
+}
+
+static LOCAL_IMAGE_TRACKER: OnceLock<Mutex<HashMap<LocalImageKey, TrackedLocalImage>>> =
+    OnceLock::new();
+
+fn local_image_tracker() -> &'static Mutex<HashMap<LocalImageKey, TrackedLocalImage>> {
+    LOCAL_IMAGE_TRACKER.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Tracks local preview images referenced by one document so hibernation and
+/// tab close can evict both CPU decoded bitmaps and GPU atlas entries once no
+/// other open document references the same file revision.
+#[derive(Default)]
+pub struct LocalImageSet {
+    keys: Mutex<HashSet<LocalImageKey>>,
+}
+
+impl LocalImageSet {
+    fn retain(&self, key: &LocalImageKey) {
+        let inserted = self
+            .keys
+            .lock()
+            .expect("local image set poisoned")
+            .insert(key.clone());
+        if !inserted {
+            return;
+        }
+        let mut tracker = local_image_tracker()
+            .lock()
+            .expect("local image tracker poisoned");
+        let entry = tracker.entry(key.clone()).or_insert(TrackedLocalImage {
+            refs: 0,
+            render_image: None,
+        });
+        entry.refs = entry.refs.saturating_add(1);
+    }
+
+    fn record_render_image(key: &LocalImageKey, rendered: &Arc<RenderImage>) {
+        let mut tracker = local_image_tracker()
+            .lock()
+            .expect("local image tracker poisoned");
+        if let Some(entry) = tracker.get_mut(key) {
+            let same = entry
+                .render_image
+                .as_ref()
+                .is_some_and(|weak| weak.as_ptr() == Arc::as_ptr(rendered));
+            if !same {
+                entry.render_image = Some(Arc::downgrade(rendered));
+            }
+        }
+    }
+
+    /// Release all local preview images tracked for this document, evicting
+    /// assets whose global refcount reaches zero from both CPU and GPU caches.
+    pub fn release(&self, mut window: Option<&mut Window>, cx: &mut App) {
+        let drained: Vec<LocalImageKey> = self
+            .keys
+            .lock()
+            .expect("local image set poisoned")
+            .drain()
+            .collect();
+        if drained.is_empty() {
+            return;
+        }
+        let drained_count = drained.len();
+        let mut to_remove = Vec::new();
+        {
+            let mut tracker = local_image_tracker()
+                .lock()
+                .expect("local image tracker poisoned");
+            for key in drained {
+                if let Some(entry) = tracker.get_mut(&key) {
+                    if entry.refs > 1 {
+                        entry.refs -= 1;
+                    } else if let Some(removed) = tracker.remove(&key) {
+                        to_remove.push((key, removed.render_image));
+                    }
+                }
+            }
+        }
+        let mut removed_count = 0usize;
+        let mut atlas_dropped = 0usize;
+        for (key, weak_render) in to_remove {
+            cx.remove_asset::<DownscaledImageLoader>(&key);
+            removed_count += 1;
+            if let Some(rendered) = weak_render.and_then(|weak| weak.upgrade()) {
+                cx.drop_image(rendered, window.as_deref_mut());
+                atlas_dropped += 1;
+            }
+        }
+        crate::typst_world::mem_log(format_args!(
+            "[mem] local_images release: drained={drained_count} removed={removed_count} atlas_dropped={atlas_dropped}"
+        ));
+    }
+}
+
+/// Compute target dimensions fitting `(w, h)` within `max_edge` and
+/// `max_pixels` while preserving aspect ratio (never upscales).
+fn fit_within_limits(w: u32, h: u32, max_edge: u32, max_pixels: u64) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (w, h);
+    }
+    let longest = w.max(h) as f64;
+    let edge_scale = if longest > max_edge as f64 {
+        max_edge as f64 / longest
+    } else {
+        1.0
+    };
+    let pixels = (w as f64) * (h as f64);
+    let area_scale = if pixels > max_pixels as f64 {
+        (max_pixels as f64 / pixels).sqrt()
+    } else {
+        1.0
+    };
+    let scale = edge_scale.min(area_scale);
+    if scale >= 1.0 {
+        return (w, h);
+    }
+    let tw = ((w as f64) * scale).floor().max(1.0) as u32;
+    let th = ((h as f64) * scale).floor().max(1.0) as u32;
+    (tw, th)
+}
+
+fn decode_downscaled_raster(
+    bytes: &[u8],
+    path: &Path,
+) -> Result<Arc<RenderImage>, ImageCacheError> {
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|err| ImageCacheError::Other(Arc::new(err.into())))?;
+    let (w, h) = (decoded.width(), decoded.height());
+    let (tw, th) = fit_within_limits(w, h, MAX_IMAGE_EDGE, MAX_IMAGE_PIXELS);
+    let resized = if tw < w || th < h {
+        decoded.resize_exact(tw, th, FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let mut rgba = resized.into_rgba8();
+    // GPUI expects BGRA pixel order inside `RenderImage`.
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let bgra_bytes = rgba.len();
+    crate::typst_world::mem_log(format_args!(
+        "[mem] local_image load: {} ({w}x{h} -> {tw}x{th}, {} KiB)",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+        bgra_bytes / 1024
+    ));
+    let frame = image::Frame::new(rgba);
+    Ok(Arc::new(RenderImage::new(vec![frame])))
+}
+
+struct DownscaledImageLoader;
+
+impl Asset for DownscaledImageLoader {
+    type Source = LocalImageKey;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        let svg_renderer = cx.svg_renderer();
+        let executor = cx.background_executor().clone();
+        async move {
+            let permit = image_decode_semaphore().acquire().await;
+            executor
+                .spawn(async move {
+                    let _permit = permit;
+                    let bytes = std::fs::read(&source.path).map_err(|err| {
+                        ImageCacheError::Asset(format!("{}: {err}", source.path.display()).into())
+                    })?;
+                    match sniff_format(&bytes) {
+                        Some("svg") => Image::from_bytes(ImageFormat::Svg, bytes)
+                            .to_image_data(svg_renderer)
+                            .map_err(Into::into),
+                        Some("gif") => Image::from_bytes(ImageFormat::Gif, bytes)
+                            .to_image_data(svg_renderer)
+                            .map_err(Into::into),
+                        _ => decode_downscaled_raster(&bytes, &source.path),
+                    }
+                })
+                .await
+        }
+    }
+}
+
 /// Resolve `url` for display, relative to `base_dir` when it is a local path.
+/// Local raster images are decoded off the UI thread, downscaled to fit a
+/// readable preview column, and tracked in `tracker` so hibernation and tab
+/// close can release both CPU and GPU memory.
+pub fn resolve_tracked(
+    url: &SharedUri,
+    base_dir: Option<&Path>,
+    tracker: &Arc<LocalImageSet>,
+) -> ImageSource {
+    let raw = url.as_ref();
+    if let Some(data) = raw.strip_prefix("data:") {
+        return decode_data_url(data)
+            .map(ImageSource::Image)
+            .unwrap_or_else(|| url.clone().into());
+    }
+    match local_path(raw, base_dir) {
+        Some(path) => {
+            let Some(key) = LocalImageKey::from_path(path.clone()) else {
+                return ImageSource::from(path);
+            };
+            let tracker = tracker.clone();
+            ImageSource::Custom(Arc::new(move |window, cx| {
+                tracker.retain(&key);
+                let result = window.use_asset::<DownscaledImageLoader>(&key, cx)?;
+                if let Ok(ref rendered) = result {
+                    LocalImageSet::record_render_image(&key, rendered);
+                }
+                Some(result)
+            }))
+        }
+        None => url.clone().into(),
+    }
+}
+
+/// Resolve `url` for display without per-document tracking.
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn resolve(url: &SharedUri, base_dir: Option<&Path>) -> ImageSource {
     let raw = url.as_ref();
     if let Some(data) = raw.strip_prefix("data:") {
@@ -337,5 +744,110 @@ mod tests {
         cache.insert(1, test_image(1, 7), 7);
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.total_bytes, 7);
+    }
+
+    #[test]
+    fn fit_within_limits_preserves_aspect_and_caps_pixels() {
+        assert_eq!(
+            fit_within_limits(200, 100, MAX_IMAGE_EDGE, MAX_IMAGE_PIXELS),
+            (200, 100)
+        );
+        assert_eq!(
+            fit_within_limits(0, 100, MAX_IMAGE_EDGE, MAX_IMAGE_PIXELS),
+            (0, 100)
+        );
+        for (w, h) in [(3034, 2618), (3171, 911), (3087, 1731)] {
+            let (tw, th) = fit_within_limits(w, h, MAX_IMAGE_EDGE, MAX_IMAGE_PIXELS);
+            assert!(
+                tw <= MAX_IMAGE_EDGE && th <= MAX_IMAGE_EDGE,
+                "{w}x{h} -> {tw}x{th}"
+            );
+            assert!(
+                (tw as u64) * (th as u64) <= MAX_IMAGE_PIXELS,
+                "{w}x{h} -> {tw}x{th}"
+            );
+            let orig_ratio = w as f64 / h as f64;
+            let new_ratio = tw as f64 / th as f64;
+            assert!(
+                (orig_ratio - new_ratio).abs() < 0.02,
+                "{w}x{h} -> {tw}x{th}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_downscaled_raster_resizes_and_swaps_to_bgra() {
+        let mut img = image::RgbaImage::new(2000, 1500);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([255, 10, 20, 255]);
+        }
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let rendered = decode_downscaled_raster(&png, Path::new("test.png")).unwrap();
+        let bytes = rendered.as_bytes(0).expect("frame bytes");
+        assert!(bytes.len() <= (MAX_IMAGE_PIXELS as usize) * 4);
+        // RGBA [255, 10, 20, 255] must become BGRA [20, 10, 255, 255].
+        assert_eq!(&bytes[0..4], &[20, 10, 255, 255]);
+    }
+
+    #[test]
+    fn decode_semaphore_caps_concurrency_and_recovers_from_cancellations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        futures::executor::block_on(async {
+            let sem = Arc::new(DecodeSemaphore::new(2));
+
+            // 1. Immediate permit dropped before first poll releases slot cleanly.
+            {
+                let _unpolled = sem.acquire();
+            }
+            assert_eq!(sem.state.lock().unwrap().in_flight, 0);
+
+            // 2. Queued waiter cancelled before waking releases cleanly without deadlock.
+            let p1 = sem.acquire().await;
+            let p2 = sem.acquire().await;
+            {
+                let _queued_cancelled = sem.acquire();
+            }
+            assert_eq!(sem.state.lock().unwrap().waiters.len(), 0);
+            assert_eq!(sem.state.lock().unwrap().in_flight, 2);
+
+            // 3. Waiter woken by drop(p1) then dropped before polling transfers slot to p4.
+            let woken_then_dropped = sem.acquire();
+            let mut p4 = sem.acquire();
+            drop(p1);
+            drop(woken_then_dropped);
+            let p4_permit = Pin::new(&mut p4).await;
+            assert_eq!(sem.state.lock().unwrap().in_flight, 2);
+            drop(p2);
+            drop(p4_permit);
+            assert_eq!(sem.state.lock().unwrap().in_flight, 0);
+
+            // 4. Stress test max in-flight across 12 concurrent tasks.
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::new();
+            for _ in 0..12 {
+                let sem = sem.clone();
+                let active = active.clone();
+                let peak = peak.clone();
+                handles.push(std::thread::spawn(move || {
+                    futures::executor::block_on(async move {
+                        let _permit = sem.acquire().await;
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert!(peak.load(Ordering::SeqCst) <= 2);
+            assert_eq!(sem.state.lock().unwrap().in_flight, 0);
+            assert!(sem.state.lock().unwrap().waiters.is_empty());
+        });
     }
 }

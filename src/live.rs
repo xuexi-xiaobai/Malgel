@@ -90,6 +90,19 @@ pub fn blocks_and_editables(source: &str) -> (Vec<Range<usize>>, Vec<Editable>) 
 }
 
 /// Top-level blocks, top-level list ranges, and editable parts of `source`,
+/// extracted from an already-parsed markdown AST.
+pub fn blocks_lists_and_editables_from_ast(
+    root: &Node,
+    source: &str,
+) -> (Vec<Range<usize>>, Vec<Range<usize>>, Vec<Editable>) {
+    let blocks = blocks_in(root, source);
+    let lists = lists_in(root, source);
+    let mut editables = Vec::new();
+    collect(root, source, &mut editables, 0);
+    (blocks, lists, editables)
+}
+
+/// Top-level blocks, top-level list ranges, and editable parts of `source`,
 /// computed from a single markdown parse.
 pub fn blocks_lists_and_editables(
     source: &str,
@@ -97,11 +110,7 @@ pub fn blocks_lists_and_editables(
     let Ok(root) = markdown::to_mdast(source, &preview_parse_options()) else {
         return (Vec::new(), Vec::new(), Vec::new());
     };
-    let blocks = blocks_in(&root, source);
-    let lists = lists_in(&root, source);
-    let mut editables = Vec::new();
-    collect(&root, source, &mut editables);
-    (blocks, lists, editables)
+    blocks_lists_and_editables_from_ast(&root, source)
 }
 
 /// Return the top-level list block containing `offset`, if any.
@@ -441,16 +450,19 @@ fn is_alert(source: &str, range: &Range<usize>) -> bool {
 pub fn editables(source: &str) -> Vec<Editable> {
     let mut out = Vec::new();
     if let Ok(root) = markdown::to_mdast(source, &preview_parse_options()) {
-        collect(&root, source, &mut out);
+        collect(&root, source, &mut out, 0);
     }
     out
 }
 
-fn collect(node: &Node, source: &str, out: &mut Vec<Editable>) {
+fn collect(node: &Node, source: &str, out: &mut Vec<Editable>, depth: usize) {
+    if depth >= crate::analysis::MAX_AST_DEPTH {
+        return;
+    }
     let Some(range) = span(node) else {
         if let Node::Root(root) = node {
             for child in &root.children {
-                collect(child, source, out);
+                collect(child, source, out, depth + 1);
             }
         }
         return;
@@ -458,7 +470,7 @@ fn collect(node: &Node, source: &str, out: &mut Vec<Editable>) {
     match node {
         Node::Root(root) => {
             for child in &root.children {
-                collect(child, source, out);
+                collect(child, source, out, depth + 1);
             }
         }
         Node::Paragraph(_) => out.push(Editable {
@@ -505,7 +517,7 @@ fn collect(node: &Node, source: &str, out: &mut Vec<Editable>) {
                             continue;
                         }
                         for child in &item_node.children {
-                            collect(child, source, out);
+                            collect(child, source, out, depth + 1);
                         }
                     }
                     _ => {}
@@ -514,7 +526,7 @@ fn collect(node: &Node, source: &str, out: &mut Vec<Editable>) {
         }
         Node::Blockquote(quote) if !is_alert(source, &range) => {
             for child in &quote.children {
-                collect(child, source, out);
+                collect(child, source, out, depth + 1);
             }
         }
         Node::Table(table) => {
@@ -1652,6 +1664,15 @@ mod tests {
     }
 
     #[test]
+    fn blocks_lists_and_editables_from_ast_matches_parse() {
+        let root = markdown::to_mdast(DOC, &preview_parse_options()).unwrap();
+        assert_eq!(
+            blocks_lists_and_editables_from_ast(&root, DOC),
+            blocks_lists_and_editables(DOC)
+        );
+    }
+
+    #[test]
     fn steps_and_navigates_within_list_block() {
         let source = "Intro\n\n1. 第一项 😀\n   - 子项\n2. 第二项\n\nAfter";
         let (_, lists, editables) = blocks_lists_and_editables(source);
@@ -1775,5 +1796,24 @@ mod tests {
                 assert_eq!(table_has_empty_row(node, source), expected, "{source:?}");
             }
         }
+    }
+
+    #[test]
+    fn collect_stops_at_max_ast_depth() {
+        let pos = || Some(markdown::unist::Position::new(1, 1, 0, 1, 2, 1));
+        let mut node = Node::Paragraph(markdown::mdast::Paragraph {
+            children: Vec::new(),
+            position: pos(),
+        });
+        for _ in 0..160 {
+            node = Node::Blockquote(markdown::mdast::Blockquote {
+                children: vec![node],
+                position: pos(),
+            });
+        }
+
+        let mut out = Vec::new();
+        collect(&node, "a", &mut out, 0);
+        assert!(out.is_empty());
     }
 }

@@ -14,16 +14,16 @@ use std::{
 };
 
 use gpui_kit::{
-    Anchor, AnyWindowHandle, App, AppContext as _, Bounds, Context, DragMoveEvent, Entity,
-    EntityId, ExternalPaths, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
+    Anchor, AnyWindowHandle, App, AppContext as _, Bounds, Context, DismissEvent, DragMoveEvent,
+    Entity, EntityId, ExternalPaths, FocusHandle, Focusable, FontWeight, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, PathPromptOptions,
     Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, WindowBounds,
-    WindowControlArea, WindowKind, WindowOptions,
+    WindowControlArea, WindowKind, WindowOptions, anchored,
     assets::IconName,
     component::{
-        ActiveTheme as _, ElementExt as _, Icon, IndexPath, Selectable as _, Sizable as _,
-        TitleBar, WindowExt as _,
+        ActiveTheme as _, ElementExt as _, GlobalState, Icon, IndexPath, Selectable as _,
+        Sizable as _, TitleBar, WindowExt as _,
         button::{Button, ButtonGroup, ButtonVariants as _},
         checkbox::Checkbox,
         command::{Command, CommandItem, CommandState},
@@ -31,7 +31,7 @@ use gpui_kit::{
         h_flex,
         input::{Escape, Input, InputState, Replace, Search},
         link::Link,
-        menu::{AppMenuBar, ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+        menu::{AppMenuBar, ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         notification::Notification,
         radio::RadioGroup,
         resizable::{h_resizable, resizable_panel},
@@ -41,7 +41,7 @@ use gpui_kit::{
         tooltip::Tooltip,
         v_flex,
     },
-    div, point,
+    deferred, div, point,
     prelude::FluentBuilder as _,
     px, rems, rgb, size, uniform_list,
 };
@@ -237,6 +237,9 @@ pub struct Workspace {
     tab_bounds: Rc<RefCell<Vec<(EntityId, Bounds<Pixels>)>>>,
     tab_bar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pending_tab_drag: Option<(EntityId, Point<Pixels>)>,
+    appearance_menu: Option<Entity<PopupMenu>>,
+    appearance_menu_bounds: Rc<Cell<Bounds<Pixels>>>,
+    _appearance_menu_sub: Option<Subscription>,
     _watch_task: Task<()>,
     document_subscriptions: Vec<(EntityId, Vec<Subscription>)>,
     _subscriptions: Vec<Subscription>,
@@ -348,6 +351,9 @@ impl Workspace {
             tab_bounds: Rc::new(RefCell::new(Vec::new())),
             tab_bar_bounds: Rc::new(RefCell::new(None)),
             pending_tab_drag: None,
+            appearance_menu: None,
+            appearance_menu_bounds: Rc::new(Cell::new(Bounds::default())),
+            _appearance_menu_sub: None,
             _watch_task: watch_task,
             document_subscriptions: Vec::new(),
             _subscriptions: subscriptions,
@@ -384,10 +390,11 @@ impl Workspace {
                 None if wanted => entry.path.as_ref().and_then(|path| {
                     let loaded = document::load(path).ok()?;
                     Some(cx.new(|cx| {
-                        DocumentView::new(
+                        DocumentView::new_with_active(
                             loaded.text,
                             Some(path.clone()),
                             loaded.line_ending,
+                            false,
                             window,
                             cx,
                         )
@@ -441,12 +448,16 @@ impl Workspace {
             } else {
                 String::new()
             };
-            let doc = cx.new(|cx| DocumentView::new(text, None, LineEnding::Lf, window, cx));
+            let doc = cx.new(|cx| {
+                DocumentView::new_with_active(text, None, LineEnding::Lf, false, window, cx)
+            });
             self.add_document(doc, false, window, cx);
         }
         self.active = active
             .unwrap_or(0)
             .min(self.documents.len().saturating_sub(1));
+        let active_doc = self.active_document().clone();
+        active_doc.update(cx, |doc, cx| doc.set_active(true, window, cx));
         if !paths.is_empty() {
             // Once the window is built: one may first ask about unsaved
             // changes, in a dialog that needs the window.
@@ -466,7 +477,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Entity<DocumentView> {
         cx.new(|cx| {
-            let mut doc = DocumentView::new(String::new(), None, LineEnding::Lf, window, cx);
+            let mut doc = DocumentView::new_with_active(
+                String::new(),
+                None,
+                LineEnding::Lf,
+                false,
+                window,
+                cx,
+            );
             doc.restore_unsaved(id, recovery, window, cx);
             doc
         })
@@ -514,14 +532,23 @@ impl Workspace {
                 }
             }),
         ];
+        let prev_active = self.documents.get(self.active).cloned();
         self.document_subscriptions
             .push((doc.entity_id(), subscriptions));
         let index = index.min(self.documents.len());
-        self.documents.insert(index, doc);
+        self.documents.insert(index, doc.clone());
         if activate {
+            if let Some(prev) = prev_active
+                && prev.entity_id() != doc.entity_id()
+            {
+                prev.update(cx, |doc, cx| doc.set_active(false, window, cx));
+            }
             self.activate(index, window, cx);
-        } else if index <= self.active && self.documents.len() > 1 {
-            self.active += 1;
+        } else if self.documents.len() > 1 {
+            doc.update(cx, |doc, cx| doc.set_active(false, window, cx));
+            if index <= self.active {
+                self.active += 1;
+            }
         }
     }
 
@@ -854,9 +881,17 @@ impl Workspace {
     ) {
         let old = self.active_document().entity_id();
         let position = self.active;
-        self.add_document(doc, false, window, cx);
-        let new = self.documents.pop().expect("just added");
-        self.documents.insert(position, new);
+        let subscriptions = vec![
+            cx.observe(&doc, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&doc, window, |_, _, event, window, cx| match event {
+                DocumentEvent::Notify(message) => {
+                    window.push_notification(Notification::info(message.clone()), cx)
+                }
+            }),
+        ];
+        self.document_subscriptions
+            .push((doc.entity_id(), subscriptions));
+        self.documents.insert(position, doc);
         if let Some(ix) = self.document_index(old) {
             let removed = self.documents.remove(ix);
             removed.update(cx, |doc, _| doc.discard_recovery());
@@ -871,7 +906,16 @@ impl Workspace {
         if self.documents.is_empty() {
             return;
         }
-        self.active = ix.min(self.documents.len() - 1);
+        let next_ix = ix.min(self.documents.len() - 1);
+        let prev = self.documents.get(self.active).cloned();
+        let next = self.documents[next_ix].clone();
+        self.active = next_ix;
+        if let Some(prev) = prev
+            && prev.entity_id() != next.entity_id()
+        {
+            prev.update(cx, |doc, cx| doc.set_active(false, window, cx));
+        }
+        next.update(cx, |doc, cx| doc.set_active(true, window, cx));
         self.tab_scroll.scroll_to_item(self.active);
         self.focus_active(window, cx);
         self.sync_file_tree(cx);
@@ -891,6 +935,61 @@ impl Workspace {
         };
         let doc = self.documents[ix].clone();
         self.confirm_unsaved(doc, AfterConfirm::CloseDocument(id), window, cx);
+    }
+
+    fn has_live_focus(&self, window: &mut Window, cx: &mut App) -> bool {
+        if self.focus_handle.contains_focused(window, cx) || GlobalState::is_in_deferred_context(cx)
+        {
+            return true;
+        }
+        if matches!(window.root::<gpui_kit::component::Root>(), Some(Some(_))) {
+            return window.has_active_dialog(cx) || window.has_active_sheet(cx);
+        }
+        false
+    }
+
+    fn toggle_appearance_menu(
+        &mut self,
+        was_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if was_open {
+            self._appearance_menu_sub = None;
+            self.appearance_menu = None;
+            cx.notify();
+            return;
+        }
+        let appearance = AppSettings::get(cx).appearance;
+        let previous_focus = if self.focus_handle.contains_focused(window, cx) {
+            window.focused(cx)
+        } else {
+            Some(self.focus_handle.clone())
+        };
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let menu = menu.when_some(previous_focus.clone(), |menu, ctx| menu.action_context(ctx));
+            let menu = [Appearance::System, Appearance::Light, Appearance::Dark]
+                .into_iter()
+                .fold(menu, |menu, option| {
+                    menu.item(
+                        PopupMenuItem::new(appearance_label(option))
+                            .checked(appearance == option)
+                            .on_click(move |_, window, cx| {
+                                window.dispatch_action(Box::new(SetAppearance(option)), cx);
+                            }),
+                    )
+                });
+            menu
+        });
+        let sub = cx.subscribe(&menu, move |this, _, _: &DismissEvent, cx| {
+            this._appearance_menu_sub = None;
+            this.appearance_menu = None;
+            cx.notify();
+        });
+        menu.read(cx).focus_handle(cx).focus(window, cx);
+        self._appearance_menu_sub = Some(sub);
+        self.appearance_menu = Some(menu);
+        cx.notify();
     }
 
     fn focus_active(&self, window: &mut Window, cx: &mut App) {
@@ -929,14 +1028,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let tabs = AppSettings::get(cx).tabs;
-        for path in paths {
+        let last = paths.len().saturating_sub(1);
+        for (ix, path) in paths.into_iter().enumerate() {
+            let activate = !tabs || ix == last;
             let path = path.canonicalize().unwrap_or(path);
-            if let Some(ix) = self
+            if let Some(existing_ix) = self
                 .documents
                 .iter()
                 .position(|doc| doc.read(cx).path() == Some(&path))
             {
-                self.activate(ix, window, cx);
+                if activate {
+                    self.activate(existing_ix, window, cx);
+                }
                 continue;
             }
             let active_doc = self.active_document();
@@ -947,7 +1050,7 @@ impl Workspace {
                 self.confirm_unsaved(active_doc.clone(), AfterConfirm::OpenPath(path), window, cx);
                 return;
             }
-            self.load_path(path, Placement::Default, None, window, cx);
+            self.load_path_inner(path, Placement::Default, None, activate, window, cx);
         }
     }
 
@@ -958,6 +1061,18 @@ impl Workspace {
         path: PathBuf,
         placement: Placement,
         anchor: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_path_inner(path, placement, anchor, true, window, cx);
+    }
+
+    fn load_path_inner(
+        &mut self,
+        path: PathBuf,
+        placement: Placement,
+        anchor: Option<String>,
+        activate: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -980,7 +1095,9 @@ impl Workspace {
                         .iter()
                         .position(|doc| doc.read(cx).path() == Some(&canonical))
                     {
-                        this.activate(ix, window, cx);
+                        if activate {
+                            this.activate(ix, window, cx);
+                        }
                         if let Some(anchor) = anchor {
                             let existing = this.documents[ix].clone();
                             this.reveal_anchor(&existing, &anchor, window, cx);
@@ -988,15 +1105,6 @@ impl Workspace {
                         return;
                     }
                     AppSettings::update(cx, |settings| settings.push_recent(&canonical));
-                    let doc = cx.new(|cx| {
-                        DocumentView::new(
-                            loaded.text,
-                            Some(canonical),
-                            loaded.line_ending,
-                            window,
-                            cx,
-                        )
-                    });
                     let (active_id, active_is_blank, active_revision) = {
                         let active = this.active_document();
                         let doc_ref = active.read(cx);
@@ -1011,10 +1119,21 @@ impl Workspace {
                         active_revision,
                         target_revision,
                     );
+                    let should_activate = replace || activate;
+                    let doc = cx.new(|cx| {
+                        DocumentView::new_with_active(
+                            loaded.text,
+                            Some(canonical),
+                            loaded.line_ending,
+                            should_activate,
+                            window,
+                            cx,
+                        )
+                    });
                     if replace {
                         this.replace_active(doc.clone(), window, cx);
                     } else {
-                        this.add_document(doc.clone(), true, window, cx);
+                        this.add_document(doc.clone(), activate, window, cx);
                     }
                     if let Some(anchor) = anchor {
                         this.reveal_anchor(&doc, &anchor, window, cx);
@@ -1947,17 +2066,21 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        for path in documents {
+        let last = documents.len().saturating_sub(1);
+        for (ix, path) in documents.into_iter().enumerate() {
+            let activate = ix == last;
             let canonical = path.canonicalize().unwrap_or(path);
-            if let Some(ix) = self
+            if let Some(existing_ix) = self
                 .documents
                 .iter()
                 .position(|doc| doc.read(cx).path() == Some(&canonical))
             {
-                self.activate(ix, window, cx);
+                if activate {
+                    self.activate(existing_ix, window, cx);
+                }
                 continue;
             }
-            self.load_path(canonical, Placement::NewTab, None, window, cx);
+            self.load_path_inner(canonical, Placement::NewTab, None, activate, window, cx);
         }
         cx.stop_propagation();
     }
@@ -1983,15 +2106,19 @@ impl Workspace {
             cx.stop_propagation();
             return;
         }
-        let mut iter = documents.into_iter();
-        if let Some(first) = iter.next() {
+        let last = documents.len().saturating_sub(1);
+        let mut iter = documents.into_iter().enumerate();
+        if let Some((ix, first)) = iter.next() {
+            let activate = ix == last;
             let canonical = first.canonicalize().unwrap_or(first);
-            if let Some(ix) = self
+            if let Some(existing_ix) = self
                 .documents
                 .iter()
                 .position(|doc| doc.read(cx).path() == Some(&canonical))
             {
-                self.activate(ix, window, cx);
+                if activate {
+                    self.activate(existing_ix, window, cx);
+                }
             } else if self.active_document().read(cx).is_dirty() {
                 self.confirm_unsaved(
                     self.active_document().clone(),
@@ -2000,20 +2127,23 @@ impl Workspace {
                     cx,
                 );
             } else {
-                self.load_path(canonical, Placement::ReplaceActive, None, window, cx);
+                self.load_path_inner(canonical, Placement::ReplaceActive, None, true, window, cx);
             }
         }
-        for path in iter {
+        for (ix, path) in iter {
+            let activate = ix == last;
             let canonical = path.canonicalize().unwrap_or(path);
-            if let Some(ix) = self
+            if let Some(existing_ix) = self
                 .documents
                 .iter()
                 .position(|doc| doc.read(cx).path() == Some(&canonical))
             {
-                self.activate(ix, window, cx);
+                if activate {
+                    self.activate(existing_ix, window, cx);
+                }
                 continue;
             }
-            self.load_path(canonical, Placement::NewTab, None, window, cx);
+            self.load_path_inner(canonical, Placement::NewTab, None, activate, window, cx);
         }
         cx.stop_propagation();
     }
@@ -2218,6 +2348,14 @@ impl Workspace {
                                 // Take clicks for menu items rather than the title
                                 // bar's drag area behind them on Windows.
                                 .occlude()
+                                // Reclaim focus before `AppMenuBar` snapshots
+                                // `action_context`, so scrolled-off Live editors
+                                // cannot swallow View/File menu actions under `Root`.
+                                .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                                    if !this.has_live_focus(window, cx) {
+                                        this.focus_handle.focus(window, cx);
+                                    }
+                                }))
                                 .h_full()
                                 .w(menus_width)
                                 .min_w_0()
@@ -2313,42 +2451,53 @@ impl Workspace {
                                         },
                                     )),
                             )
-                            .child(
-                                Button::new("appearance")
-                                    .ghost()
-                                    .small()
-                                    .compact()
-                                    .icon(Icon::new(appearance_icon))
-                                    .tooltip(appearance_tooltip)
-                                    .dropdown_menu_with_anchor(
-                                        Anchor::TopRight,
-                                        move |menu, _, _| {
-                                            [
-                                                Appearance::System,
-                                                Appearance::Light,
-                                                Appearance::Dark,
-                                            ]
-                                            .into_iter()
-                                            .fold(
-                                                menu,
-                                                |menu, option| {
-                                                    menu.item(
-                                                        PopupMenuItem::new(appearance_label(
-                                                            option,
-                                                        ))
-                                                        .checked(appearance == option)
-                                                        .on_click(move |_, window, cx| {
-                                                            window.dispatch_action(
-                                                                Box::new(SetAppearance(option)),
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    )
-                                                },
-                                            )
-                                        },
-                                    ),
-                            ),
+                            .child({
+                                let appearance_menu = self.appearance_menu.clone();
+                                let appearance_open = appearance_menu.is_some();
+                                let bounds_slot = self.appearance_menu_bounds.clone();
+                                let trigger_bounds = bounds_slot.get();
+                                div()
+                                    .id("appearance-wrapper")
+                                    .relative()
+                                    .on_prepaint(move |bounds, _, _| {
+                                        bounds_slot.set(bounds);
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                            this.toggle_appearance_menu(
+                                                appearance_open,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(
+                                        Button::new("appearance")
+                                            .ghost()
+                                            .small()
+                                            .compact()
+                                            .open(appearance_open)
+                                            .icon(Icon::new(appearance_icon))
+                                            .when(!appearance_open, |button| {
+                                                button.tooltip(appearance_tooltip)
+                                            }),
+                                    )
+                                    .when_some(appearance_menu, |this, menu| {
+                                        this.child(deferred(
+                                            anchored()
+                                                .anchor(Anchor::TopRight)
+                                                .position(point(
+                                                    trigger_bounds.right(),
+                                                    trigger_bounds.bottom() + px(4.),
+                                                ))
+                                                .snap_to_window_with_margin(px(8.))
+                                                .child(div().occlude().child(menu)),
+                                        ))
+                                    })
+                            }),
                     ),
             )
     }
@@ -3883,12 +4032,19 @@ impl Render for Workspace {
                 self.cross_window_hover = None;
             }
         }
-        // Keyboard commands need a focused element inside the workspace; if
-        // focus was lost (e.g. its element left the layout), take it back.
-        if window.focused(cx).is_none() {
+        // Keyboard and menu commands need a focused element inside the
+        // workspace; reclaim focus when none is set or a virtualized Live
+        // editor unmounted and left a dangling handle.
+        if window.focused(cx).is_none() || !self.has_live_focus(window, cx) {
+            let ws = cx.weak_entity();
             let focus = self.focus_handle.clone();
             window.defer(cx, move |window, cx| {
-                if window.focused(cx).is_none() {
+                let reclaim = ws
+                    .update(cx, |this, cx| {
+                        window.focused(cx).is_none() || !this.has_live_focus(window, cx)
+                    })
+                    .unwrap_or(false);
+                if reclaim {
                     focus.focus(window, cx);
                 }
             });
@@ -5059,6 +5215,522 @@ mod tests {
                 taken
             });
             assert_eq!(taken.read(cx).source().as_ref(), "# Keep Alive");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn switching_tabs_hibernates_inactive_and_preserves_state(cx: &mut gpui_kit::TestAppContext) {
+        let (workspace, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        tabs: true,
+                        focus_mode: false,
+                        layout: Layout::Split,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                let menu_bar = crate::menus::init(cx);
+                Workspace::new(Vec::new(), menu_bar, window, cx)
+            })
+        };
+
+        let (a, b) = cx.update(|window, cx| {
+            let a = cx.new(|cx| {
+                DocumentView::new(
+                    "# Alpha\n\nBody text.".to_string(),
+                    Some(PathBuf::from("alpha.md")),
+                    LineEnding::Lf,
+                    window,
+                    cx,
+                )
+            });
+            let b = cx.new(|cx| {
+                DocumentView::new(
+                    "# Beta\n\nSecond doc.".to_string(),
+                    Some(PathBuf::from("beta.md")),
+                    LineEnding::Lf,
+                    window,
+                    cx,
+                )
+            });
+            workspace.update(cx, |ws, cx| {
+                ws.replace_active(a.clone(), window, cx);
+            });
+            let editor = a.read(cx).editor().clone();
+            a.update(cx, |doc, cx| {
+                doc.set_cursor(7, window, cx);
+            });
+            editor.update(cx, |editor, cx| {
+                editor.replace("!", window, cx);
+            });
+            (a, b)
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            assert!(a.read(cx).is_dirty());
+            assert!(!a.read(cx).is_hibernated());
+
+            // Activating B hibernates A and keeps B hydrated.
+            workspace.update(cx, |ws, cx| {
+                ws.add_document(b.clone(), true, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            assert!(a.read(cx).is_hibernated());
+            assert!(a.read(cx).is_preview_stale());
+            assert!(!a.read(cx).is_editor_highlighted());
+            assert_eq!(a.read(cx).preview_text(cx), "");
+            assert!(!b.read(cx).is_hibernated());
+            assert!(!b.read(cx).is_preview_stale());
+            assert!(b.read(cx).is_editor_highlighted());
+
+            // Switching back wakes A with dirty flag, text, path, and cursor intact.
+            workspace.update(cx, |ws, cx| {
+                ws.activate(0, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            assert!(!a.read(cx).is_hibernated());
+            assert!(!a.read(cx).is_preview_stale());
+            assert!(a.read(cx).is_editor_highlighted());
+            assert!(a.read(cx).is_dirty());
+            assert_eq!(a.read(cx).path(), Some(&PathBuf::from("alpha.md")));
+            assert_eq!(a.read(cx).cursor(cx), 8);
+            assert!(a.read(cx).source().contains("!"));
+            assert!(b.read(cx).is_hibernated());
+            assert!(b.read(cx).is_preview_stale());
+            assert!(!b.read(cx).is_editor_highlighted());
+            assert_eq!(b.read(cx).preview_text(cx), "");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn regression_30_cycles_layout_roundtrip_and_bg_reload(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::size;
+
+        let dir = std::env::temp_dir().join(format!("malgel-regression-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bg_path = dir.join("bg.md");
+        let make_doc = |title: &str, extra: &str| {
+            let mut s = format!("# {title}\n\n{extra}\n\nInline math $x^2 + y^2 = z^2$.\n\n");
+            for i in 0..40 {
+                s.push_str(&format!(
+                    "## Section {i}\n\nParagraph {i} with **bold** and `code`.\n\n"
+                ));
+            }
+            s
+        };
+        let bg_initial = make_doc("BgInitial", "Original body.");
+        std::fs::write(&bg_path, &bg_initial).unwrap();
+
+        let (workspace, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                let mut settings = crate::settings::Settings {
+                    tabs: true,
+                    focus_mode: false,
+                    restore_session: false,
+                    layout: Layout::Live,
+                    ..crate::settings::Settings::default()
+                };
+                settings.syntax_colors.enabled = true;
+                crate::themes::init(settings, cx);
+            });
+            cx.add_window_view(|window, cx| {
+                let menu_bar = crate::menus::init(cx);
+                Workspace::new(Vec::new(), menu_bar, window, cx)
+            })
+        };
+
+        let docs = cx.update(|window, cx| {
+            let d0 = cx.new(|cx| {
+                DocumentView::new(
+                    bg_initial.clone(),
+                    Some(bg_path.clone()),
+                    LineEnding::Lf,
+                    window,
+                    cx,
+                )
+            });
+            let d1 = cx.new(|cx| {
+                DocumentView::new(make_doc("Doc1", "Body 1"), None, LineEnding::Lf, window, cx)
+            });
+            let d2 = cx.new(|cx| {
+                DocumentView::new(make_doc("Doc2", "Body 2"), None, LineEnding::Lf, window, cx)
+            });
+            let d3 = cx.new(|cx| {
+                DocumentView::new(make_doc("Doc3", "Body 3"), None, LineEnding::Lf, window, cx)
+            });
+            workspace.update(cx, |ws, cx| {
+                ws.replace_active(d0.clone(), window, cx);
+                ws.add_document(d1.clone(), false, window, cx);
+                ws.add_document(d2.clone(), false, window, cx);
+                ws.add_document(d3.clone(), false, window, cx);
+            });
+            vec![d0, d1, d2, d3]
+        });
+        cx.simulate_resize(size(px(1000.), px(640.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+
+        // Record non-zero caret and preview scroll on tab 0 (bg.md).
+        cx.update(|window, cx| {
+            docs[0].update(cx, |doc, cx| {
+                doc.set_cursor(25, window, cx);
+                doc.scroll_preview_to_item(12, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        let saved_scroll_ix = cx.update(|_, cx| docs[0].read(cx).preview_scroll_top(cx).item_ix);
+        assert!(
+            saved_scroll_ix >= 10,
+            "expected scrolled preview, got {saved_scroll_ix}"
+        );
+
+        // 1) 30 full tab-switch cycles: only active tab stays hydrated.
+        for step in 1..=30 {
+            let target = step % docs.len();
+            cx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.activate(target, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                for (ix, doc) in docs.iter().enumerate() {
+                    if ix == target {
+                        assert!(
+                            !doc.read(cx).is_hibernated(),
+                            "active doc {ix} hibernated at step {step}"
+                        );
+                        assert!(
+                            !doc.read(cx).is_preview_stale(),
+                            "active doc {ix} preview stale at step {step}"
+                        );
+                        assert!(
+                            !doc.read(cx).is_editor_highlighted(),
+                            "live mode should not keep tree-sitter on doc {ix}"
+                        );
+                    } else {
+                        assert!(
+                            doc.read(cx).is_hibernated(),
+                            "inactive doc {ix} not hibernated at step {step}"
+                        );
+                        assert!(
+                            doc.read(cx).is_preview_stale(),
+                            "inactive doc {ix} preview not stale at step {step}"
+                        );
+                        assert!(
+                            !doc.read(cx).is_editor_highlighted(),
+                            "inactive doc {ix} highlighted at step {step}"
+                        );
+                        assert_eq!(
+                            doc.read(cx).preview_text(cx),
+                            "",
+                            "inactive doc {ix} kept preview text"
+                        );
+                    }
+                }
+            });
+        }
+
+        // Return to tab 0 and verify cursor + scroll survived 30 cycles.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.activate(0, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.update(|_, cx| {
+            assert_eq!(docs[0].read(cx).cursor(cx), 25);
+            let restored = docs[0].read(cx).preview_scroll_top(cx).item_ix;
+            assert!(
+                restored >= 8,
+                "expected preview scroll restored near {saved_scroll_ix}, got {restored}"
+            );
+        });
+
+        // 2) Live -> Editor -> Preview -> Split -> Live round-trip checks syntax_decorations + math + live editor.
+        for layout in [Layout::Editor, Layout::Preview, Layout::Split, Layout::Live] {
+            cx.update(|_, cx| {
+                AppSettings::update(cx, |s| s.layout = layout);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let d0 = docs[0].read(cx);
+                match layout {
+                    Layout::Editor => {
+                        assert!(d0.is_editor_highlighted());
+                        assert!(d0.is_preview_stale());
+                        assert!(
+                            d0.has_syntax_decorations(),
+                            "Editor mode must compute syntax_spans + decorations after leaving Live"
+                        );
+                        assert!(!d0.has_live_editable());
+                    }
+                    Layout::Preview => {
+                        assert!(!d0.is_editor_highlighted());
+                        assert!(!d0.is_preview_stale());
+                        assert!(d0.preview_text(cx).contains("$x^2 + y^2 = z^2$"));
+                        assert!(!d0.has_live_editable());
+                    }
+                    Layout::Split => {
+                        assert!(d0.is_editor_highlighted());
+                        assert!(!d0.is_preview_stale());
+                        assert!(
+                            d0.has_syntax_decorations(),
+                            "Split mode must keep syntax decorations"
+                        );
+                        assert!(d0.preview_text(cx).contains("$x^2 + y^2 = z^2$"));
+                        assert!(!d0.has_live_editable());
+                    }
+                    Layout::Live => {
+                        assert!(!d0.is_editor_highlighted());
+                        assert!(!d0.is_preview_stale());
+                        assert!(d0.preview_text(cx).contains("$x^2 + y^2 = z^2$"));
+                        assert!(
+                            d0.has_live_editable(),
+                            "Live mode should reopen editable after round-trip"
+                        );
+                    }
+                }
+            });
+        }
+
+        // 3) External modification on a hibernated background tab keeps it hibernated, then wakes with new content.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.activate(1, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        let bg_updated = make_doc("BgUpdatedExternally", "Reloaded body content.");
+        std::fs::write(&bg_path, &bg_updated).unwrap();
+        cx.update(|window, cx| {
+            assert!(docs[0].read(cx).is_hibernated());
+            let loaded = crate::document::load(&bg_path).unwrap();
+            docs[0].update(cx, |doc, cx| {
+                doc.reload(loaded.text, loaded.line_ending, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let d0 = docs[0].read(cx);
+            assert!(
+                d0.is_hibernated(),
+                "reloading background tab must not wake it"
+            );
+            assert!(
+                d0.is_preview_stale(),
+                "reloading background tab must keep preview stale"
+            );
+            assert!(!d0.is_editor_highlighted());
+            assert!(d0.source().contains("BgUpdatedExternally"));
+            assert_eq!(d0.analysis().outline[0].text, "BgUpdatedExternally");
+
+            workspace.update(cx, |ws, cx| {
+                ws.activate(0, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let d0 = docs[0].read(cx);
+            assert!(!d0.is_hibernated());
+            assert!(!d0.is_preview_stale());
+            assert!(d0.preview_text(cx).contains("Reloaded body content."));
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn live_scrolled_unmounted_editor_still_toggles_sidebars_from_menu(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{MouseButton, VisualTestContext, size};
+
+        let (workspace, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        tabs: false,
+                        focus_mode: false,
+                        restore_session: false,
+                        file_sidebar: false,
+                        outline_sidebar: false,
+                        layout: Layout::Live,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            let ws_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let ws_slot_inner = ws_slot.clone();
+            let (_root, cx) = cx.add_window_view(|window, cx| {
+                let menu_bar = crate::menus::init(cx);
+                let ws = cx.new(|cx| Workspace::new(Vec::new(), menu_bar, window, cx));
+                *ws_slot_inner.borrow_mut() = Some(ws.clone());
+                gpui_kit::component::Root::new(ws, window, cx)
+            });
+            let ws = ws_slot.borrow().clone().unwrap();
+            (ws, cx)
+        };
+        let cx: &mut VisualTestContext = cx;
+        cx.simulate_resize(size(px(1920.), px(1080.)));
+
+        let long_doc = (0..220)
+            .map(|i| format!("Paragraph {i}: filler line to push block 0 well off screen.\n\n"))
+            .collect::<String>();
+        cx.update(|window, cx| {
+            let doc = cx.new(|cx| DocumentView::new(long_doc, None, LineEnding::Lf, window, cx));
+            workspace.update(cx, |ws, cx| {
+                ws.add_document(doc, true, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Scroll far past block 0 so the mounted `live_editor` unmounts, then
+        // also place focus on an unmounted handle with no intervening render so
+        // the test exercises the menu bar's capture-phase recovery guard.
+        cx.update(|window, cx| {
+            let doc = workspace.read(cx).active_document().clone();
+            doc.update(cx, |d, cx| d.scroll_preview_to_item(200, cx));
+            window.draw(cx).clear(cx);
+            let dangling = cx.focus_handle();
+            dangling.focus(window, cx);
+            assert!(
+                !workspace.read(cx).focus_handle.contains_focused(window, cx),
+                "precondition: focus must be outside Workspace before clicking View"
+            );
+        });
+
+        let menus = TITLE_BAR_TEST_BOUNDS
+            .with(|map| map.borrow().get("menus").copied())
+            .expect("menus bounds");
+        let view_pt = point(menus.left() + px(115.), menus.center().y);
+        cx.simulate_mouse_move(view_pt, None, Default::default());
+        cx.simulate_mouse_down(view_pt, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(view_pt, MouseButton::Left, Default::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                workspace.read(cx).focus_handle.contains_focused(window, cx),
+                "opening View menu after scrolling Live doc must keep focus inside Workspace"
+            );
+            window.dispatch_action(Box::new(ToggleFileSidebar), cx);
+            window.dispatch_action(Box::new(ToggleOutline), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let settings = AppSettings::get(cx);
+            assert!(
+                settings.file_sidebar,
+                "ToggleFileSidebar must succeed from View menu after scrolling off-screen"
+            );
+            assert!(
+                settings.outline_sidebar,
+                "ToggleOutline must succeed from View menu after scrolling off-screen"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn appearance_menu_opens_stays_open_and_toggles_closed(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{MouseButton, VisualTestContext, size};
+
+        let (workspace, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        tabs: false,
+                        focus_mode: false,
+                        restore_session: false,
+                        appearance: Appearance::System,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            let ws_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let ws_slot_inner = ws_slot.clone();
+            let (_root, cx) = cx.add_window_view(|window, cx| {
+                let menu_bar = crate::menus::init(cx);
+                let ws = cx.new(|cx| Workspace::new(Vec::new(), menu_bar, window, cx));
+                *ws_slot_inner.borrow_mut() = Some(ws.clone());
+                gpui_kit::component::Root::new(ws, window, cx)
+            });
+            let ws = ws_slot.borrow().clone().unwrap();
+            (ws, cx)
+        };
+        let cx: &mut VisualTestContext = cx;
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let buttons = TITLE_BAR_TEST_BOUNDS
+            .with(|map| map.borrow().get("buttons").copied())
+            .expect("buttons bounds");
+        let app_pt = point(buttons.right() - px(20.), buttons.center().y);
+
+        // Hover long enough for tooltip, then click to open the appearance menu.
+        cx.simulate_mouse_move(app_pt, None, Default::default());
+        cx.executor().advance_clock(Duration::from_millis(800));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_down(app_pt, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(app_pt, MouseButton::Left, Default::default());
+
+        for frame in 0..4 {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(
+                    workspace.read(cx).appearance_menu.is_some(),
+                    "appearance menu closed unexpectedly on frame {frame}"
+                );
+            });
+            cx.executor().advance_clock(Duration::from_millis(16));
+        }
+
+        // Second click on the trigger closes it cleanly without reopening.
+        cx.simulate_mouse_down(app_pt, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(app_pt, MouseButton::Left, Default::default());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                workspace.read(cx).appearance_menu.is_none(),
+                "second click on appearance button must close the menu"
+            );
         });
     }
 }

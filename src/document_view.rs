@@ -26,8 +26,10 @@ use gpui_kit::{
     },
     canvas,
     component::{
-        ActiveTheme as _, ElementExt as _, Icon, RopeExt as _, Theme,
+        ActiveTheme as _, ElementExt as _, Icon, RopeExt as _, Sizable as _, Theme,
+        button::Button,
         clipboard::Clipboard,
+        h_flex,
         input::{
             Backspace, Copy, Cut, Delete, Editor, EditorState, Enter, Escape, IndentInline,
             InputEvent, InputState, MoveDown, MoveEnd, MoveHome, MoveLeft, MoveRight, MoveToEnd,
@@ -73,6 +75,9 @@ const RECOVERY_DEBOUNCE: Duration = Duration::from_secs(1);
 const MAX_EDITOR_SCROLL_ATTEMPTS: u8 = 4;
 /// How much of the text outside the current paragraph fades in focus mode.
 const FOCUS_FADE: f32 = 0.7;
+/// Documents at or above this byte size open in protective mode (plain editor,
+/// preview and syntax highlighting paused) until the user opts in.
+pub const LARGE_DOC_BYTES: usize = 1024 * 1024;
 
 /// Which pane the other one follows while scroll sync is on.
 ///
@@ -350,6 +355,10 @@ pub struct DocumentView {
     revision: usize,
     analysis: Arc<Analysis>,
     analysis_task: Option<Task<()>>,
+    /// True when `self.analysis.syntax_spans` was computed for the current revision.
+    analysis_has_syntax: bool,
+    /// True when the in-flight `analysis_task` requested `syntax_spans`.
+    analysis_task_wants_syntax: bool,
     /// A heading to show once the outline is known, from following a link.
     pending_anchor: Option<String>,
 
@@ -402,6 +411,21 @@ pub struct DocumentView {
     container_origin: Point<Pixels>,
     /// Lazily initialized read-only find bar for Preview and Live Preview modes.
     preview_find: Option<find::PreviewFind>,
+    /// True while this tab is inactive in the background (preview, highlighter,
+    /// and render caches are released).
+    hibernated: bool,
+    /// True when `self.source.len() >= LARGE_DOC_BYTES`.
+    large_mode: bool,
+    /// True after the user explicitly opts in to rendering preview and syntax
+    /// highlighting on a large document.
+    force_preview_for_large: bool,
+    /// True when `self.preview` currently holds `""` or stale text vs `self.source`.
+    preview_stale: bool,
+    /// Whether `self.editor` currently has the `"markdown"` Tree-sitter highlighter.
+    editor_highlighted: bool,
+    /// Saved preview scroll position preserved across hibernate/wake and
+    /// Editor-only layout switches.
+    saved_preview_scroll: Option<ListOffset>,
     last_layout: Layout,
     _subscriptions: Vec<Subscription>,
 }
@@ -417,10 +441,25 @@ impl DocumentView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_active(text, path, line_ending, true, window, cx)
+    }
+
+    /// A document showing `text`, saved at `path` when it has one. When
+    /// `active` is `false`, heavy preview parsing and the Tree-sitter
+    /// highlighter are skipped so background tabs stay hibernated.
+    pub fn new_with_active(
+        text: String,
+        path: Option<PathBuf>,
+        line_ending: LineEnding,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let settings = AppSettings::get(cx).clone();
+        let large_mode = text.len() >= LARGE_DOC_BYTES;
+        let editor_highlighted = active && Self::shows_editor(cx) && !large_mode;
         let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("markdown")
+            let state = EditorState::new(window, cx)
                 .line_number(settings.line_numbers)
                 .soft_wrap(settings.soft_wrap)
                 .tab_size(TabSize {
@@ -429,7 +468,12 @@ impl DocumentView {
                 })
                 .indent_guides(false)
                 .searchable(true)
-                .placeholder(tr!("editor.placeholder"))
+                .placeholder(tr!("editor.placeholder"));
+            if editor_highlighted {
+                state.language("markdown")
+            } else {
+                state
+            }
         });
         let preview = cx.new(|cx| TextViewState::markdown("", cx));
 
@@ -448,9 +492,14 @@ impl DocumentView {
             // A re-parse can rebuild the preview's rows, which resets its
             // scroll position; realign once the new rows exist.
             cx.observe(&preview, |this, preview, cx| {
+                if this.hibernated || this.preview_stale {
+                    return;
+                }
                 this.keep_live_rows(&preview, cx);
                 let rows = preview.read(cx).list_state().item_count();
-                if rows != this.synced_preview_rows {
+                if rows > 0 && this.restore_saved_preview_scroll(&preview, cx) {
+                    cx.notify();
+                } else if rows != this.synced_preview_rows {
                     this.sync_preview(true, cx);
                 }
                 this.refresh_preview_find_on_preview_change(&preview, cx);
@@ -530,6 +579,8 @@ impl DocumentView {
             revision: 0,
             analysis: Arc::default(),
             analysis_task: None,
+            analysis_has_syntax: false,
+            analysis_task_wants_syntax: false,
             pending_anchor: None,
             recovery_id: session::new_recovery_id(),
             recovery_written: false,
@@ -558,6 +609,12 @@ impl DocumentView {
             auto_scroll: None,
             container_origin: point(px(0.), px(0.)),
             preview_find: None,
+            hibernated: !active,
+            large_mode,
+            force_preview_for_large: false,
+            preview_stale: true,
+            editor_highlighted,
+            saved_preview_scroll: None,
             last_layout: if settings.focus_mode {
                 Layout::Editor
             } else {
@@ -594,8 +651,8 @@ impl DocumentView {
 
     /// Open Find (or Replace when `replace` is true) for the active view mode.
     pub fn find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if Self::shows_editor(cx) {
-            if self.is_split(cx) {
+        if Self::shows_editor(cx) || self.is_large_protected() {
+            if self.is_split(cx) && !self.is_large_protected() {
                 self.set_scroll_driver(ScrollDriver::Editor);
             }
             self.editor
@@ -943,11 +1000,7 @@ impl DocumentView {
         display_name(self.path.as_ref())
     }
 
-    /// Release extension cycle roots and retained find snapshots before the
-    /// document is dropped.
-    pub fn release_caches(&mut self, window: Option<&mut Window>, cx: &mut App) {
-        self.auto_scroll = None;
-        self.extension_roots.release_caches(window, cx);
+    fn clear_preview_find_caches(&mut self) {
         if let Some(find) = self.preview_find.as_mut() {
             if !find.open {
                 find.close();
@@ -959,6 +1012,272 @@ impl DocumentView {
                 find.state.clear_snapshot();
             }
         }
+    }
+
+    pub(crate) fn is_large_protected(&self) -> bool {
+        self.large_mode && !self.force_preview_for_large
+    }
+
+    fn preview_allowed(&self, cx: &App) -> bool {
+        !self.hibernated && Self::shows_preview(cx) && !self.is_large_protected()
+    }
+
+    fn highlighter_allowed(&self, cx: &App) -> bool {
+        !self.hibernated && Self::shows_editor(cx) && !self.is_large_protected()
+    }
+
+    pub(crate) fn enable_large_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.force_preview_for_large {
+            return;
+        }
+        self.force_preview_for_large = true;
+        self.sync_editor_highlighter(cx);
+        self.sync_preview_content(cx);
+        self.schedule_analysis(false, cx);
+        if !self.hibernated && Self::is_live(cx) && self.live_editable.is_none() {
+            let caret = self.editor.read(cx).cursor();
+            self.live_open_at(caret, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn clear_live_state_for_large(&mut self, cx: &mut Context<Self>) {
+        self.live_editor.update(cx, |editor, cx| {
+            editor.set_list_selection(None, cx);
+            editor.stop_blink(cx);
+        });
+        if let Some(editable) = self.live_editable.take() {
+            let caret = editable.range.start + self.live_editor.read(cx).cursor();
+            self.editor.update(cx, |editor, cx| {
+                editor.set_selected_range(caret..caret, cx);
+            });
+        }
+        self.live_index = None;
+        self.live_rows = None;
+        self.live_typing = None;
+        self.live_ime_undo_open = false;
+        self.live_press_list_block = None;
+        self.live_list_selection = None;
+        self.live_list_dragging = false;
+        self.pending_list_drag = None;
+        self.live_state.set_list_selection(None);
+        self.live_state.set(None);
+        self.live_state.set_focus(None);
+    }
+
+    fn sync_editor_highlighter(&mut self, cx: &mut Context<Self>) {
+        let want = self.highlighter_allowed(cx);
+        if want && !self.editor_highlighted {
+            self.editor
+                .update(cx, |editor, cx| editor.set_highlighter("markdown", cx));
+            self.editor_highlighted = true;
+        } else if !want && self.editor_highlighted {
+            self.editor
+                .update(cx, |editor, cx| editor.set_highlighter("", cx));
+            self.editor_highlighted = false;
+        }
+        if !want {
+            if let Some(decorations) = self.syntax_decorations.take() {
+                decorations.clear(cx);
+            }
+            self.syntax_applied = None;
+        }
+    }
+
+    fn restore_saved_preview_scroll(
+        &mut self,
+        preview: &Entity<TextViewState>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(saved) = self.saved_preview_scroll else {
+            return false;
+        };
+        let list = preview.read(cx).list_state();
+        let rows = list.item_count();
+        if rows == 0 {
+            return false;
+        }
+        self.saved_preview_scroll = None;
+        let clamped = if saved.item_ix < rows {
+            saved
+        } else {
+            ListOffset {
+                item_ix: rows - 1,
+                offset_in_item: px(0.),
+            }
+        };
+        list.scroll_to(clamped);
+        self.synced_preview_rows = rows;
+        self.synced_preview_scroll = Some(list.logical_scroll_top());
+        true
+    }
+
+    fn sync_preview_content(&mut self, cx: &mut Context<Self>) {
+        let want = self.preview_allowed(cx);
+        if want {
+            if !self.preview_stale {
+                return;
+            }
+            self.preview_stale = false;
+            let source = self.source.clone();
+            self.preview
+                .update(cx, |preview, cx| preview.set_text(&source, cx));
+            if source.is_empty() {
+                self.saved_preview_scroll = None;
+                self.synced_preview_rows = 0;
+            } else {
+                let preview = self.preview.clone();
+                if self.restore_saved_preview_scroll(&preview, cx) {
+                    cx.notify();
+                }
+            }
+        } else if !self.preview_stale {
+            let list = self.preview.read(cx).list_state();
+            if list.item_count() > 0 {
+                self.saved_preview_scroll = Some(list.logical_scroll_top());
+            }
+            self.preview_stale = true;
+            self.live_rows = None;
+            self.synced_preview_rows = 0;
+            self.preview.update(cx, |preview, cx| {
+                preview.clear_range_highlights(cx);
+                preview.set_text("", cx);
+            });
+        }
+    }
+
+    /// Switch this tab between active (hydrated for the current layout) and
+    /// background/hibernated (heavy preview, Tree-sitter highlighter, live
+    /// index, find snapshots, and render caches released).
+    pub fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if active {
+            if !self.hibernated {
+                self.sync_editor_highlighter(cx);
+                self.sync_preview_content(cx);
+                return;
+            }
+            self.hibernated = false;
+            self.sync_editor_highlighter(cx);
+            self.sync_preview_content(cx);
+            self.update_syntax_highlighting(cx);
+            self.update_focus_dimming(cx);
+            self.schedule_spell_check(true, cx);
+            if self.preview_find.as_ref().is_some_and(|find| find.open) {
+                if Self::shows_editor(cx) {
+                    self.close_preview_find(false, window, cx);
+                } else {
+                    self.apply_preview_find(false, cx);
+                }
+            }
+            crate::typst_world::mem_log(format_args!("[doc_wake] name={}", self.name()));
+            cx.notify();
+            return;
+        }
+        if self.hibernated {
+            return;
+        }
+        self.stop_auto_scroll(cx);
+        self.column_drag = None;
+        self.live_editor.update(cx, |editor, cx| {
+            editor.set_list_selection(None, cx);
+            editor.stop_blink(cx);
+        });
+        if let Some(editable) = self.live_editable.take() {
+            let caret = editable.range.start + self.live_editor.read(cx).cursor();
+            self.editor.update(cx, |editor, cx| {
+                editor.set_selected_range(caret..caret, cx);
+                editor.set_auto_close(true, window, cx);
+            });
+        }
+        self.live_index = None;
+        self.live_rows = None;
+        self.live_typing = None;
+        self.live_ime_undo_open = false;
+        self.live_press_list_block = None;
+        self.live_list_selection = None;
+        self.live_list_dragging = false;
+        self.pending_list_drag = None;
+        self.live_state.set_list_selection(None);
+        self.live_state.set(None);
+        self.live_state.set_focus(None);
+        self.hibernated = true;
+        self.sync_preview_content(cx);
+        self.sync_editor_highlighter(cx);
+        self.extension_roots.release_caches(Some(window), cx);
+        self.preview_env.release_local_images(Some(window), cx);
+        self.clear_preview_find_caches();
+        if !self.analysis.syntax_spans.is_empty() {
+            self.analysis = Arc::new(Analysis {
+                stats: self.analysis.stats,
+                blocks: self.analysis.blocks.clone(),
+                outline: self.analysis.outline.clone(),
+                syntax_spans: Vec::new(),
+                content_hash: self.analysis.content_hash,
+            });
+        }
+        self.analysis_has_syntax = false;
+        self.analysis_task_wants_syntax = false;
+        self.heading_flash = None;
+        self.heading_flash_task = None;
+        crate::typst_world::mem_log(format_args!("[doc_hibernate] name={}", self.name()));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_hibernated(&self) -> bool {
+        self.hibernated
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_preview_stale(&self) -> bool {
+        self.preview_stale
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_editor_highlighted(&self) -> bool {
+        self.editor_highlighted
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_text(&self, cx: &App) -> String {
+        self.preview.read(cx).rendered_text().source().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_syntax_decorations(&self) -> bool {
+        self.analysis_has_syntax
+            && self.syntax_decorations.is_some()
+            && !self.analysis.syntax_spans.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_preview_to_item(&self, ix: usize, cx: &mut App) {
+        self.preview.update(cx, |preview, _| {
+            preview.list_state().scroll_to(gpui_kit::ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_scroll_top(&self, cx: &App) -> gpui_kit::ListOffset {
+        self.preview.read(cx).list_state().logical_scroll_top()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_live_editable(&self) -> bool {
+        self.live_editable.is_some()
+    }
+
+    /// Release extension cycle roots and retained find snapshots before the
+    /// document is dropped.
+    pub fn release_caches(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        self.auto_scroll = None;
+        self.extension_roots
+            .release_caches(window.as_deref_mut(), cx);
+        self.preview_env.release_local_images(window, cx);
+        self.clear_preview_find_caches();
         crate::typst_world::mem_log(format_args!("[doc_release] name={}", self.name()));
     }
 
@@ -980,12 +1299,16 @@ impl DocumentView {
     }
 
     pub fn set_cursor(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |editor, cx| {
+        let offset = self.editor.update(cx, |editor, cx| {
             let offset = floor_char_boundary(&editor.value(), offset);
             editor.set_selected_range(offset..offset, cx);
             let position = editor.text().offset_to_position(offset);
             editor.set_cursor_position(position, window, cx);
+            offset
         });
+        if !self.hibernated && !self.is_large_protected() && self.live_editable.is_some() {
+            self.live_open_at(offset, window, cx);
+        }
     }
 
     /// Replace the document with `text` read from `path`.
@@ -1002,6 +1325,8 @@ impl DocumentView {
         self.path = path;
         self.line_ending = line_ending;
         self.dirty = false;
+        self.force_preview_for_large = false;
+        self.large_mode = text.len() >= LARGE_DOC_BYTES;
         self.synced_editor_scroll = None;
         self.editor
             .update(cx, |editor, cx| editor.set_value(text, window, cx));
@@ -1014,7 +1339,7 @@ impl DocumentView {
     /// The whole text was replaced: in Live Preview, edit the block at the
     /// caret afresh, without undo steps for text that isn't the same.
     fn live_reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.live_editable.is_some() {
+        if !self.is_large_protected() && self.live_editable.is_some() {
             self.live_undo.clear();
             self.live_redo.clear();
             let caret = self.editor.read(cx).cursor();
@@ -1083,15 +1408,41 @@ impl DocumentView {
 
     fn on_text_changed(&mut self, debounce: bool, cx: &mut Context<Self>) {
         let source = self.editor.read(cx).value();
-        self.preview
-            .update(cx, |preview, cx| preview.set_text(&source, cx));
+        self.large_mode = source.len() >= LARGE_DOC_BYTES;
+        if self.is_large_protected() {
+            if self.live_editable.is_some() || self.live_index.is_some() || self.live_rows.is_some()
+            {
+                self.clear_live_state_for_large(cx);
+            }
+            if !self.preview_stale {
+                self.sync_preview_content(cx);
+            }
+            if self.editor_highlighted || self.syntax_decorations.is_some() {
+                self.sync_editor_highlighter(cx);
+            }
+        } else {
+            if !self.editor_highlighted && self.highlighter_allowed(cx) {
+                self.sync_editor_highlighter(cx);
+            }
+            if self.preview_allowed(cx) {
+                self.preview
+                    .update(cx, |preview, cx| preview.set_text(&source, cx));
+                self.preview_stale = false;
+            } else {
+                self.preview_stale = true;
+            }
+        }
         self.source = source;
         // Assume an edit until the analysis can tell the text matches disk.
         self.dirty = true;
         self.set_scroll_driver(ScrollDriver::Editor);
         self.revision += 1;
         self.focus_block = None;
-        if self.preview_find.as_ref().is_some_and(|find| find.open) && Self::is_live(cx) {
+        if !self.hibernated
+            && !self.is_large_protected()
+            && self.preview_find.as_ref().is_some_and(|find| find.open)
+            && Self::is_live(cx)
+        {
             self.apply_preview_find(false, cx);
         }
         self.schedule_analysis(debounce, cx);
@@ -1103,13 +1454,27 @@ impl DocumentView {
     fn schedule_analysis(&mut self, debounce: bool, cx: &mut Context<Self>) {
         let revision = self.revision;
         let source = self.source.clone();
+        let large_protected = self.is_large_protected();
+        let include_syntax = !large_protected
+            && !self.hibernated
+            && Self::shows_editor(cx)
+            && AppSettings::get(cx).syntax_colors.enabled;
+        let include_live = !large_protected && !self.hibernated && Self::is_live(cx);
+        self.analysis_task_wants_syntax = include_syntax;
         self.analysis_task = Some(cx.spawn(async move |this, cx| {
             if debounce {
                 cx.background_executor().timer(ANALYSIS_DEBOUNCE).await;
             }
-            let analysis = cx
+            let live_source = source.clone();
+            let (analysis, live_parts) = cx
                 .background_executor()
-                .spawn(async move { Analysis::of(&source) })
+                .spawn(async move {
+                    if large_protected {
+                        (Analysis::of_large(&source), None)
+                    } else {
+                        Analysis::of_and_live(&source, include_syntax, include_live)
+                    }
+                })
                 .await;
             _ = this.update(cx, |this, cx| {
                 if this.revision != revision {
@@ -1117,15 +1482,30 @@ impl DocumentView {
                 }
                 this.dirty = analysis.content_hash != this.saved_hash;
                 this.analysis = Arc::new(analysis);
+                this.analysis_has_syntax = include_syntax;
                 this.analysis_task = None;
+                this.analysis_task_wants_syntax = false;
+                if !this.hibernated
+                    && include_live
+                    && let Some((blocks, lists, editables)) = live_parts
+                {
+                    this.live_index = Some(LiveIndex {
+                        source: live_source,
+                        blocks: Arc::from(blocks),
+                        lists: Arc::from(lists),
+                        editables: Arc::from(editables),
+                    });
+                }
                 if this.dirty {
                     this.schedule_recovery(cx);
                 } else {
                     this.discard_recovery();
                 }
-                this.schedule_spell_check(true, cx);
-                this.update_syntax_highlighting(cx);
-                this.sync_preview(true, cx);
+                if !this.hibernated {
+                    this.schedule_spell_check(true, cx);
+                    this.update_syntax_highlighting(cx);
+                    this.sync_preview(true, cx);
+                }
                 cx.notify();
             });
         }));
@@ -1212,29 +1592,46 @@ impl DocumentView {
             self.column_drag = None;
             self.stop_auto_scroll(cx);
         }
-        if Self::shows_editor(cx) {
-            self.close_preview_find(false, window, cx);
-        } else if self.preview_find.as_ref().is_some_and(|find| find.open) {
-            self.apply_preview_find(false, cx);
-        }
-        if Self::is_live(cx) && self.live_editable.is_none() {
-            let caret = self.editor.read(cx).cursor();
-            self.live_open_at(caret, window, cx);
-        } else if !Self::is_live(cx) && self.live_editable.is_some() {
-            self.live_close(window, cx);
-        }
         self.editor.update(cx, |editor, cx| {
             editor.set_soft_wrap(settings.soft_wrap, window, cx);
             editor.set_line_number(settings.line_numbers && !settings.focus_mode, window, cx);
             editor.set_folding(!settings.focus_mode, window, cx);
         });
+        if self.hibernated {
+            self.math_overflow_applied = settings.math_overflow;
+            self.focus_block = None;
+            self.sync_editor_highlighter(cx);
+            self.sync_preview_content(cx);
+            return;
+        }
+        self.sync_editor_highlighter(cx);
+        self.sync_preview_content(cx);
+        if Self::shows_editor(cx) {
+            self.close_preview_find(false, window, cx);
+        } else if self.preview_find.as_ref().is_some_and(|find| find.open) {
+            self.apply_preview_find(false, cx);
+        }
+        if self.is_large_protected() {
+            if self.live_editable.is_some() {
+                self.live_close(window, cx);
+            }
+        } else if Self::is_live(cx) && self.live_editable.is_none() {
+            let caret = self.editor.read(cx).cursor();
+            self.live_open_at(caret, window, cx);
+        } else if !Self::is_live(cx) && self.live_editable.is_some() {
+            self.live_close(window, cx);
+        }
         self.schedule_spell_check(false, cx);
         self.focus_block = None;
         self.update_focus_dimming(cx);
         self.update_syntax_highlighting(cx);
         if settings.math_overflow != self.math_overflow_applied {
             self.math_overflow_applied = settings.math_overflow;
-            self.reparse_preview();
+            if Self::shows_preview(cx) {
+                self.reparse_preview();
+            } else {
+                self.preview_stale = true;
+            }
         }
     }
 
@@ -1441,11 +1838,17 @@ impl DocumentView {
     /// Apply user-configured Markdown syntax colors to the plain editor.
     fn update_syntax_highlighting(&mut self, cx: &mut Context<Self>) {
         let colors = AppSettings::get(cx).syntax_colors.clone();
-        if !colors.enabled {
+        if !self.highlighter_allowed(cx) || !colors.enabled {
             if let Some(decorations) = self.syntax_decorations.take() {
                 decorations.clear(cx);
             }
             self.syntax_applied = None;
+            return;
+        }
+        if !self.analysis_has_syntax && !self.source.is_empty() {
+            if !(self.analysis_task.is_some() && self.analysis_task_wants_syntax) {
+                self.schedule_analysis(false, cx);
+            }
             return;
         }
         let key = (self.revision, colors.clone());
@@ -1576,13 +1979,46 @@ impl DocumentView {
     pub fn focus_target(&self, cx: &App) -> FocusHandle {
         // By the layout, not whether a block is open: a layout just chosen
         // opens or closes the block editor after focus is given.
-        if Self::is_live(cx) {
-            self.live_editor.focus_handle(cx)
+        if self.is_large_protected() {
+            self.editor.focus_handle(cx)
+        } else if Self::is_live(cx) {
+            if self.live_editor_mounted_readonly(cx) {
+                self.live_editor.focus_handle(cx)
+            } else {
+                self.preview.read(cx).focus_handle().clone()
+            }
         } else if Self::shows_editor(cx) {
             self.editor.focus_handle(cx)
         } else {
             self.preview.read(cx).focus_handle().clone()
         }
+    }
+
+    fn live_editor_mounted_readonly(&self, cx: &App) -> bool {
+        if self.source.trim().is_empty() {
+            return true;
+        }
+        if self.live_editable.is_none() {
+            return false;
+        }
+        let Some(focus) = self.live_state.focus() else {
+            return false;
+        };
+        let Some(index) = self
+            .live_index
+            .as_ref()
+            .filter(|index| index.matches(&self.source))
+        else {
+            return false;
+        };
+        let Some(block_ix) = find::block_index_for_offset(&index.blocks, focus.start) else {
+            return false;
+        };
+        self.preview
+            .read(cx)
+            .list_state()
+            .bounds_for_item(block_ix)
+            .is_some()
     }
 
     /// Return cached `(blocks, editables)` for `source`, reparsing at most
@@ -3153,6 +3589,15 @@ impl DocumentView {
         settings.focus_mode || settings.layout.shows_editor()
     }
 
+    fn shows_preview(cx: &App) -> bool {
+        let settings = AppSettings::get(cx);
+        !settings.focus_mode
+            && matches!(
+                settings.layout,
+                Layout::Split | Layout::Preview | Layout::Live
+            )
+    }
+
     fn apply(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
         let selection = edit.selection.clone();
         if self.live_editable.is_some() {
@@ -3211,7 +3656,7 @@ impl DocumentView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !Self::shows_editor(cx) && self.live_editable.is_none() {
+        if !Self::shows_editor(cx) && !self.is_large_protected() && self.live_editable.is_none() {
             return;
         }
         let (text, selection) = self.editing(cx);
@@ -3380,6 +3825,11 @@ impl DocumentView {
 
     /// Show the heading a link's `#anchor` names, once the outline is known.
     pub fn reveal_anchor(&mut self, anchor: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hibernated {
+            self.set_active(true, window, cx);
+        } else {
+            self.sync_preview_content(cx);
+        }
         if self.analysis_task.is_some() {
             self.pending_anchor = Some(anchor.to_string());
             return;
@@ -3425,7 +3875,10 @@ impl DocumentView {
                 });
             });
         }
-        if let Some((block, _)) = self.analysis.blocks.block_at_line(heading.line as f32) {
+        if Self::shows_preview(cx)
+            && let Some((block, _)) = self.analysis.blocks.block_at_line(heading.line as f32)
+        {
+            self.saved_preview_scroll = None;
             self.preview.update(cx, |preview, cx| {
                 preview.list_state().scroll_to(ListOffset {
                     item_ix: block,
@@ -3482,7 +3935,14 @@ impl DocumentView {
         let line = if Self::shows_editor(cx) {
             editor.cursor_position().line as usize
         } else {
-            let top = self.preview.read(cx).list_state().logical_scroll_top();
+            let top = if self.preview_stale {
+                self.saved_preview_scroll.unwrap_or(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                })
+            } else {
+                self.preview.read(cx).list_state().logical_scroll_top()
+            };
             self.analysis
                 .blocks
                 .line_at_block(top.item_ix, 0.)
@@ -3516,7 +3976,7 @@ impl DocumentView {
     /// the preview drives, it only records where the editor is, so the
     /// editor's catching up is not mistaken for the user scrolling it.
     fn sync_preview(&mut self, force: bool, cx: &mut Context<Self>) {
-        if !self.syncs_scrolling(cx) {
+        if self.hibernated || self.preview_stale || !self.syncs_scrolling(cx) {
             return;
         }
         let editor = self.editor.read(cx);
@@ -3577,7 +4037,11 @@ impl DocumentView {
     /// preview. Runs after every frame the preview paints, so it catches
     /// wheel, trackpad, scrollbar and keyboard scrolling alike.
     fn sync_editor(&mut self, cx: &mut Context<Self>) {
-        if !self.syncs_scrolling(cx) || self.scroll_driver != ScrollDriver::Preview {
+        if self.hibernated
+            || self.preview_stale
+            || !self.syncs_scrolling(cx)
+            || self.scroll_driver != ScrollDriver::Preview
+        {
             return;
         }
         let list = self.preview.read(cx).list_state().clone();
@@ -3658,6 +4122,46 @@ impl DocumentView {
 
     // ---------------------------------------------------------------------
     // Rendering
+
+    fn render_large_doc_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let accent = theme.warning;
+        h_flex()
+            .id("large-doc-banner")
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_4()
+            .py(px(6.))
+            .bg(accent.opacity(0.10))
+            .border_b_1()
+            .border_color(accent.opacity(0.30))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(theme.foreground)
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .small()
+                            .text_color(accent),
+                    )
+                    .child(tr!("large_doc.notice")),
+            )
+            .child(
+                Button::new("large-doc-render-preview")
+                    .label(tr!("large_doc.render_preview"))
+                    .xsmall()
+                    .outline()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.enable_large_preview(window, cx);
+                    })),
+            )
+    }
 
     fn render_editor(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let document = cx.weak_entity();
@@ -3774,6 +4278,7 @@ impl DocumentView {
         let document = cx.weak_entity();
         let base_dir = self.dir().map(Arc::<Path>::from);
         self.preview_env.set_base_dir(base_dir.clone());
+        let local_images = self.preview_env.local_images();
         let pane_width = self.pane_width(self.preview_width, window, cx);
         let width_rems = self.column_width_rems(cx);
         let inset = column_inset(pane_width, width_rems, cx);
@@ -3826,7 +4331,9 @@ impl DocumentView {
                     .pl(inset)
                     .pr(inset)
                     .py_8()
-                    .image_source(move |url| images::resolve(url, base_dir.as_deref()))
+                    .image_source(move |url| {
+                        images::resolve_tracked(url, base_dir.as_deref(), &local_images)
+                    })
                     .code_block_actions(|code_block, _, _| {
                         Clipboard::new("copy-code").value(code_block.code())
                     })
@@ -4819,11 +5326,19 @@ impl Render for DocumentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Shown in Live Preview (newly opened, or the layout just chosen):
         // open the block at the caret.
-        if Self::is_live(cx) && self.live_editable.is_none() {
+        if !self.hibernated
+            && !self.is_large_protected()
+            && Self::is_live(cx)
+            && self.live_editable.is_none()
+        {
             let document = cx.entity();
             window.defer(cx, move |window, cx| {
                 document.update(cx, |this, cx| {
-                    if Self::is_live(cx) && this.live_editable.is_none() {
+                    if !this.hibernated
+                        && !this.is_large_protected()
+                        && Self::is_live(cx)
+                        && this.live_editable.is_none()
+                    {
                         let caret = this.editor.read(cx).cursor();
                         this.live_open_at(caret, window, cx);
                     }
@@ -4844,22 +5359,36 @@ impl Render for DocumentView {
         } else {
             settings.layout
         };
-        let body = match layout {
-            Layout::Editor => self.render_editor(window, cx).into_any_element(),
-            Layout::Preview => self.render_preview(window, cx).into_any_element(),
-            Layout::Live => self.render_live(window, cx).into_any_element(),
-            Layout::Split => h_resizable("document-split")
+        let body = if self.is_large_protected() {
+            v_flex()
+                .size_full()
+                .child(self.render_large_doc_banner(cx))
                 .child(
-                    resizable_panel()
-                        .size_range(rems(16.).to_pixels(window.rem_size())..Pixels::MAX)
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
                         .child(self.render_editor(window, cx)),
                 )
-                .child(
-                    resizable_panel()
-                        .size_range(rems(16.).to_pixels(window.rem_size())..Pixels::MAX)
-                        .child(self.render_preview(window, cx)),
-                )
-                .into_any_element(),
+                .into_any_element()
+        } else {
+            match layout {
+                Layout::Editor => self.render_editor(window, cx).into_any_element(),
+                Layout::Preview => self.render_preview(window, cx).into_any_element(),
+                Layout::Live => self.render_live(window, cx).into_any_element(),
+                Layout::Split => h_resizable("document-split")
+                    .child(
+                        resizable_panel()
+                            .size_range(rems(16.).to_pixels(window.rem_size())..Pixels::MAX)
+                            .child(self.render_editor(window, cx)),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size_range(rems(16.).to_pixels(window.rem_size())..Pixels::MAX)
+                            .child(self.render_preview(window, cx)),
+                    )
+                    .into_any_element(),
+            }
         };
         let document = cx.weak_entity();
         div()
@@ -4879,9 +5408,9 @@ impl Render for DocumentView {
             }))
             .child(body)
             .when_some(
-                self.preview_find
-                    .as_ref()
-                    .filter(|find| find.open && !Self::shows_editor(cx)),
+                self.preview_find.as_ref().filter(|find| {
+                    find.open && !Self::shows_editor(cx) && !self.is_large_protected()
+                }),
                 |this, find| this.child(find.render(cx)),
             )
             .when(self.column_drag.is_some(), |this| {
@@ -6620,6 +7149,239 @@ mod tests {
             assert!(session.replace_mode);
             assert_eq!(d.scroll_driver, ScrollDriver::Editor);
             assert!(d.preview_find.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn mode_aware_hydration_toggles_preview_and_highlighter(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::VisualTestContext;
+
+        let md = "# Title\n\nSome **bold** paragraph.\n";
+        let (doc, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Editor,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                DocumentView::new(md.to_string(), None, LineEnding::Lf, window, cx)
+            })
+        };
+        let cx: &mut VisualTestContext = cx;
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+            }
+        };
+        settle(cx);
+
+        // Editor mode: highlighter active, preview stays empty & stale.
+        doc.read_with(cx, |d, cx| {
+            assert!(!d.is_hibernated());
+            assert!(d.is_editor_highlighted());
+            assert!(d.is_preview_stale());
+            assert_eq!(d.preview_text(cx), "");
+        });
+
+        // Switch to Live mode: highlighter dropped, preview hydrated.
+        cx.update(|_, cx| {
+            AppSettings::update(cx, |settings| settings.layout = Layout::Live);
+        });
+        settle(cx);
+        doc.read_with(cx, |d, cx| {
+            assert!(!d.is_hibernated());
+            assert!(!d.is_editor_highlighted());
+            assert!(!d.is_preview_stale());
+            assert!(d.syntax_decorations.is_none());
+            assert_eq!(d.preview_text(cx), md);
+        });
+
+        // Switch back to Editor mode: highlighter restored, preview released.
+        cx.update(|_, cx| {
+            AppSettings::update(cx, |settings| settings.layout = Layout::Editor);
+        });
+        settle(cx);
+        doc.read_with(cx, |d, cx| {
+            assert!(d.is_editor_highlighted());
+            assert!(d.is_preview_stale());
+            assert_eq!(d.preview_text(cx), "");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn hibernated_reload_keeps_tab_hibernated_and_marks_preview_stale(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::VisualTestContext;
+
+        let (doc, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Split,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                DocumentView::new_with_active(
+                    "# Initial\n".to_string(),
+                    None,
+                    LineEnding::Lf,
+                    false,
+                    window,
+                    cx,
+                )
+            })
+        };
+        let cx: &mut VisualTestContext = cx;
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+            }
+        };
+        settle(cx);
+
+        doc.read_with(cx, |d, cx| {
+            assert!(d.is_hibernated());
+            assert!(d.is_preview_stale());
+            assert!(!d.is_editor_highlighted());
+            assert_eq!(d.preview_text(cx), "");
+            assert_eq!(d.source().as_ref(), "# Initial\n");
+        });
+
+        // Reload on hibernated tab updates source & analysis without waking.
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| {
+                d.reload("# Updated\n\nBody".to_string(), LineEnding::Lf, window, cx);
+            });
+        });
+        settle(cx);
+        doc.read_with(cx, |d, cx| {
+            assert!(d.is_hibernated());
+            assert!(d.is_preview_stale());
+            assert!(!d.is_editor_highlighted());
+            assert_eq!(d.preview_text(cx), "");
+            assert_eq!(d.source().as_ref(), "# Updated\n\nBody");
+            assert_eq!(d.analysis().outline.len(), 1);
+            assert_eq!(d.analysis().outline[0].text, "Updated");
+        });
+
+        // Waking hydrates preview and highlighter for Split mode.
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| d.set_active(true, window, cx));
+        });
+        settle(cx);
+        doc.read_with(cx, |d, cx| {
+            assert!(!d.is_hibernated());
+            assert!(!d.is_preview_stale());
+            assert!(d.is_editor_highlighted());
+            assert_eq!(d.preview_text(cx), "# Updated\n\nBody");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn large_doc_enters_protective_mode_and_can_opt_in(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::VisualTestContext;
+
+        let para = "word".repeat(2000);
+        let mut large_md = String::with_capacity(LARGE_DOC_BYTES + 16 * 1024);
+        large_md.push_str("# Large Doc\n\n");
+        while large_md.len() < LARGE_DOC_BYTES {
+            large_md.push_str(&para);
+            large_md.push_str("\n\n");
+        }
+        assert!(large_md.len() >= LARGE_DOC_BYTES);
+
+        let (doc, cx) = {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                crate::themes::init(
+                    crate::settings::Settings {
+                        layout: Layout::Split,
+                        ..crate::settings::Settings::default()
+                    },
+                    cx,
+                );
+            });
+            cx.add_window_view(|window, cx| {
+                DocumentView::new(large_md.clone(), None, LineEnding::Lf, window, cx)
+            })
+        };
+        let cx: &mut VisualTestContext = cx;
+        let settle = |cx: &mut VisualTestContext| {
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+            }
+        };
+        settle(cx);
+
+        doc.read_with(cx, |d, cx| {
+            assert!(d.is_large_protected());
+            assert!(d.is_preview_stale());
+            assert!(!d.is_editor_highlighted());
+            assert_eq!(d.preview_text(cx), "");
+            assert!(!d.analysis_has_syntax);
+            assert!(d.analysis().syntax_spans.is_empty());
+            assert_eq!(d.analysis().outline.len(), 1);
+            assert_eq!(d.analysis().outline[0].text, "Large Doc");
+        });
+
+        // Opting in restores highlighter and preview hydration.
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| d.enable_large_preview(window, cx));
+        });
+        settle(cx);
+        doc.read_with(cx, |d, cx| {
+            assert!(!d.is_large_protected());
+            assert!(!d.is_preview_stale());
+            assert!(d.is_editor_highlighted());
+            assert_eq!(d.preview_text(cx), large_md);
+        });
+
+        // Hibernate + wake preserves the session opt-in.
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| d.set_active(false, window, cx));
+        });
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| d.set_active(true, window, cx));
+        });
+        settle(cx);
+        doc.read_with(cx, |d, _| {
+            assert!(!d.is_large_protected());
+        });
+
+        // Loading a brand-new large document re-enables protective mode.
+        cx.update(|window, cx| {
+            doc.update(cx, |d, cx| {
+                d.load_text(large_md.clone(), None, LineEnding::Lf, window, cx);
+            });
+        });
+        settle(cx);
+        doc.read_with(cx, |d, cx| {
+            assert!(d.is_large_protected());
+            assert!(d.is_preview_stale());
+            assert!(!d.is_editor_highlighted());
+            assert_eq!(d.preview_text(cx), "");
         });
     }
 }

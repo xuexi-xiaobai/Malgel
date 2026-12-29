@@ -46,6 +46,8 @@ use crate::{
 pub struct PreviewEnv {
     /// The document's folder, which relative image paths start from.
     base_dir: Mutex<Option<Arc<Path>>>,
+    /// Local preview images tracked for eviction on hibernate/close.
+    local_images: Arc<images::LocalImageSet>,
 }
 
 impl PreviewEnv {
@@ -55,6 +57,14 @@ impl PreviewEnv {
 
     pub fn base_dir(&self) -> Option<Arc<Path>> {
         self.base_dir.lock().expect("preview env poisoned").clone()
+    }
+
+    pub fn local_images(&self) -> Arc<images::LocalImageSet> {
+        self.local_images.clone()
+    }
+
+    pub fn release_local_images(&self, window: Option<&mut Window>, cx: &mut App) {
+        self.local_images.release(window, cx);
     }
 }
 
@@ -66,9 +76,10 @@ pub fn nested_view(
     env: &Arc<PreviewEnv>,
 ) -> TextView {
     let base_dir = env.base_dir();
+    let local_images = env.local_images();
     TextView::markdown(id, markdown)
         .markdown_extensions(extensions)
-        .image_source(move |url| images::resolve(url, base_dir.as_deref()))
+        .image_source(move |url| images::resolve_tracked(url, base_dir.as_deref(), &local_images))
         .on_link_click(crate::links::on_click)
         .w_full()
 }

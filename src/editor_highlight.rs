@@ -31,7 +31,7 @@ pub struct SyntaxSpan {
 /// Collect syntax highlight spans from a pre-parsed Markdown AST and its `source`.
 pub fn scan_ast(root: &Node, source: &str) -> Vec<SyntaxSpan> {
     let mut out = Vec::new();
-    collect(root, source, &mut out);
+    collect(root, source, &mut out, 0);
     out
 }
 
@@ -49,7 +49,10 @@ fn span_of(node: &Node) -> Option<Range<usize>> {
     (pos.start.offset < pos.end.offset).then_some(pos.start.offset..pos.end.offset)
 }
 
-fn collect(node: &Node, source: &str, out: &mut Vec<SyntaxSpan>) {
+fn collect(node: &Node, source: &str, out: &mut Vec<SyntaxSpan>, depth: usize) {
+    if depth >= crate::analysis::MAX_AST_DEPTH {
+        return;
+    }
     match node {
         Node::Heading(heading) => {
             if let Some(range) = span_of(node) {
@@ -59,7 +62,7 @@ fn collect(node: &Node, source: &str, out: &mut Vec<SyntaxSpan>) {
                 });
             }
             for child in &heading.children {
-                collect(child, source, out);
+                collect(child, source, out, depth + 1);
             }
         }
         Node::Math(_) => {
@@ -95,7 +98,7 @@ fn collect(node: &Node, source: &str, out: &mut Vec<SyntaxSpan>) {
                 });
             }
             for child in &strong.children {
-                collect(child, source, out);
+                collect(child, source, out, depth + 1);
             }
         }
         Node::Emphasis(emphasis) => {
@@ -106,7 +109,7 @@ fn collect(node: &Node, source: &str, out: &mut Vec<SyntaxSpan>) {
                 });
             }
             for child in &emphasis.children {
-                collect(child, source, out);
+                collect(child, source, out, depth + 1);
             }
         }
         Node::InlineCode(_) => {
@@ -138,14 +141,14 @@ fn collect(node: &Node, source: &str, out: &mut Vec<SyntaxSpan>) {
             }
             if let Some(children) = node.children() {
                 for child in children {
-                    collect(child, source, out);
+                    collect(child, source, out, depth + 1);
                 }
             }
         }
         _ => {
             if let Some(children) = node.children() {
                 for child in children {
-                    collect(child, source, out);
+                    collect(child, source, out, depth + 1);
                 }
             }
         }
@@ -188,5 +191,30 @@ mod tests {
             doc[s.range.clone()].contains("$5")
                 && matches!(s.kind, SyntaxKind::InlineMath | SyntaxKind::BlockMath)
         }));
+    }
+
+    #[test]
+    fn scan_ast_stops_at_max_ast_depth() {
+        let pos = || Some(markdown::unist::Position::new(1, 1, 0, 1, 5, 4));
+        let mut node = Node::Text(markdown::mdast::Text {
+            value: "leaf".into(),
+            position: pos(),
+        });
+        for ix in 0..160 {
+            node = if ix % 2 == 0 {
+                Node::Strong(markdown::mdast::Strong {
+                    children: vec![node],
+                    position: pos(),
+                })
+            } else {
+                Node::Emphasis(markdown::mdast::Emphasis {
+                    children: vec![node],
+                    position: pos(),
+                })
+            };
+        }
+
+        let spans = scan_ast(&node, "abcd");
+        assert_eq!(spans.len(), crate::analysis::MAX_AST_DEPTH);
     }
 }

@@ -1067,7 +1067,7 @@ pub(crate) const DISPLAY_MATH_SCALE: f32 = 1.3;
 /// byte budget before LRU eviction.
 const MATH_CACHE_LIMIT: usize = 512;
 const MATH_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const MATH_CACHE_MAX_DECODED_BYTES: usize = 24 * 1024 * 1024;
+const MATH_CACHE_MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum concurrent background formula renders.
 const MATH_MAX_CONCURRENT: usize = 4;
 
@@ -1996,7 +1996,7 @@ enum DiagramLookup {
 /// byte budget before LRU eviction.
 const DIAGRAM_CACHE_LIMIT: usize = 128;
 const DIAGRAM_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-const DIAGRAM_CACHE_MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
+const DIAGRAM_CACHE_MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum concurrent background Mermaid diagram renders.
 const DIAGRAM_MAX_CONCURRENT: usize = 2;
 /// Diagrams are laid out for this text size and scaled with the preview's.

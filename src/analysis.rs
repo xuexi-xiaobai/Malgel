@@ -6,9 +6,15 @@
 //! the heading outline, and a content hash used to detect when an edit has
 //! returned the document to its saved state.
 
-use std::hash::{Hash as _, Hasher as _};
+use std::{
+    hash::{Hash as _, Hasher as _},
+    ops::Range,
+};
 
 use markdown::{ParseOptions, mdast::Node};
+
+/// Maximum AST traversal depth before recursion stops to avoid stack overflow.
+pub const MAX_AST_DEPTH: usize = 100;
 
 /// Words per minute used for the reading-time estimate.
 const READING_WORDS_PER_MINUTE: usize = 230;
@@ -163,35 +169,55 @@ pub struct Analysis {
     pub content_hash: u64,
 }
 
+/// Top-level blocks, top-level list ranges, and editable parts extracted
+/// from a parsed AST.
+pub type LiveParts = (
+    Vec<Range<usize>>,
+    Vec<Range<usize>>,
+    Vec<crate::live::Editable>,
+);
+
 impl Analysis {
+    #[cfg(test)]
     pub fn of(source: &str) -> Self {
+        Self::of_with_options(source, true)
+    }
+
+    #[cfg(test)]
+    pub fn of_with_options(source: &str, include_syntax: bool) -> Self {
+        Self::of_and_live(source, include_syntax, false).0
+    }
+
+    pub fn from_ast(source: &str, root_node: &Node, include_syntax: bool) -> Self {
         let stats = Stats::of(source);
         let mut starts = Vec::new();
         let mut outline = Vec::new();
-        let mut syntax_spans = Vec::new();
 
-        if let Ok(root_node) = markdown::to_mdast(source, &preview_parse_options()) {
-            if let Node::Root(root) = &root_node {
-                for node in &root.children {
-                    let Some(position) = node.position() else {
-                        continue;
-                    };
-                    let line = position.start.line.saturating_sub(1);
-                    starts.push(line);
-                    if let Node::Heading(heading) = node {
-                        let text = plain_text(&heading.children);
-                        if !text.is_empty() {
-                            outline.push(Heading {
-                                level: heading.depth,
-                                text,
-                                line,
-                            });
-                        }
+        if let Node::Root(root) = root_node {
+            for node in &root.children {
+                let Some(position) = node.position() else {
+                    continue;
+                };
+                let line = position.start.line.saturating_sub(1);
+                starts.push(line);
+                if let Node::Heading(heading) = node {
+                    let text = plain_text(&heading.children, 0);
+                    if !text.is_empty() {
+                        outline.push(Heading {
+                            level: heading.depth,
+                            text,
+                            line,
+                        });
                     }
                 }
             }
-            syntax_spans = crate::editor_highlight::scan_ast(&root_node, source);
         }
+
+        let syntax_spans = if include_syntax {
+            crate::editor_highlight::scan_ast(root_node, source)
+        } else {
+            Vec::new()
+        };
 
         Self {
             stats,
@@ -199,6 +225,86 @@ impl Analysis {
             outline,
             syntax_spans,
             content_hash: content_hash(source),
+        }
+    }
+
+    /// Fast linear analysis for very large documents without building an AST.
+    pub fn of_large(source: &str) -> Self {
+        let stats = Stats::of(source);
+        let mut starts = Vec::new();
+        let mut outline = Vec::new();
+        let mut active_fence: Option<(char, usize)> = None;
+        let mut in_block = false;
+
+        for (line_ix, line) in source.lines().enumerate() {
+            if let Some((fence_ch, fence_len)) = active_fence {
+                if let Some((ch, len, info)) = fence_marker(line)
+                    && ch == fence_ch
+                    && len >= fence_len
+                    && info.trim().is_empty()
+                {
+                    active_fence = None;
+                }
+                continue;
+            }
+
+            if line.trim().is_empty() {
+                in_block = false;
+                continue;
+            }
+
+            if !in_block {
+                starts.push(line_ix);
+                in_block = true;
+            }
+
+            if let Some((ch, len, info)) = fence_marker(line)
+                && (ch == '~' || !info.contains('`'))
+            {
+                active_fence = Some((ch, len));
+                continue;
+            }
+
+            if let Some((level, text)) = parse_atx_heading(line)
+                && !text.is_empty()
+            {
+                outline.push(Heading {
+                    level,
+                    text,
+                    line: line_ix,
+                });
+            }
+        }
+
+        Self {
+            stats,
+            blocks: BlockIndex::new(starts, stats.lines),
+            outline,
+            syntax_spans: Vec::new(),
+            content_hash: content_hash(source),
+        }
+    }
+
+    pub fn of_and_live(
+        source: &str,
+        include_syntax: bool,
+        include_live: bool,
+    ) -> (Self, Option<LiveParts>) {
+        if let Ok(root_node) = markdown::to_mdast(source, &preview_parse_options()) {
+            let analysis = Self::from_ast(source, &root_node, include_syntax);
+            let live = include_live
+                .then(|| crate::live::blocks_lists_and_editables_from_ast(&root_node, source));
+            (analysis, live)
+        } else {
+            let stats = Stats::of(source);
+            let analysis = Self {
+                stats,
+                blocks: BlockIndex::new(Vec::new(), stats.lines),
+                outline: Vec::new(),
+                syntax_spans: Vec::new(),
+                content_hash: content_hash(source),
+            };
+            (analysis, None)
         }
     }
 }
@@ -220,8 +326,58 @@ pub fn content_hash(source: &str) -> u64 {
     hasher.finish()
 }
 
-fn plain_text(nodes: &[Node]) -> String {
+fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
+    let spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if spaces > 3 {
+        return None;
+    }
+    let rest = &line[spaces..];
+    let ch = rest.chars().next()?;
+    if !matches!(ch, '`' | '~') {
+        return None;
+    }
+    let marker_byte = ch as u8;
+    let count = rest.bytes().take_while(|&b| b == marker_byte).count();
+    if count < 3 {
+        return None;
+    }
+    Some((ch, count, &rest[count..]))
+}
+
+fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
+    let spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if spaces > 3 {
+        return None;
+    }
+    let rest = &line[spaces..];
+    let level = rest.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&level) {
+        return None;
+    }
+    let after_hashes = &rest[level..];
+    if !after_hashes.is_empty() && !after_hashes.starts_with([' ', '\t']) {
+        return None;
+    }
+    let mut content = after_hashes.trim();
+    let trimmed_end = content.trim_end_matches('#');
+    if trimmed_end.len() < content.len()
+        && (trimmed_end.is_empty() || trimmed_end.ends_with([' ', '\t']))
+    {
+        content = trimmed_end.trim_end();
+    }
+    Some((level as u8, content.to_string()))
+}
+
+fn plain_text(nodes: &[Node], depth: usize) -> String {
     let mut out = String::new();
+    plain_text_inner(nodes, depth, &mut out);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn plain_text_inner(nodes: &[Node], depth: usize, out: &mut String) {
+    if depth >= MAX_AST_DEPTH {
+        return;
+    }
     for node in nodes {
         match node {
             Node::Text(text) => out.push_str(&text.value),
@@ -229,12 +385,11 @@ fn plain_text(nodes: &[Node]) -> String {
             Node::InlineMath(math) => out.push_str(&math.value),
             other => {
                 if let Some(children) = other.children() {
-                    out.push_str(&plain_text(children));
+                    plain_text_inner(children, depth + 1, out);
                 }
             }
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -300,5 +455,127 @@ mod tests {
     fn hash_tracks_content() {
         assert_eq!(content_hash("a"), content_hash("a"));
         assert_ne!(content_hash("a"), content_hash("b"));
+    }
+
+    #[test]
+    fn of_with_options_skips_syntax_only() {
+        let source = "# Title\n\nParagraph with **bold** and `code`.\n\n- item\n";
+        let full = Analysis::of(source);
+        let no_syntax = Analysis::of_with_options(source, false);
+
+        assert_eq!(no_syntax.stats, full.stats);
+        assert_eq!(no_syntax.blocks, full.blocks);
+        assert_eq!(no_syntax.outline, full.outline);
+        assert_eq!(no_syntax.content_hash, full.content_hash);
+        assert!(!full.syntax_spans.is_empty());
+        assert!(no_syntax.syntax_spans.is_empty());
+    }
+
+    #[test]
+    fn from_ast_and_of_and_live_match_separate_calls() {
+        let source = "# Heading\n\nText with *em*.\n\n- one\n- two\n";
+        let root = markdown::to_mdast(source, &preview_parse_options()).unwrap();
+        let from_ast = Analysis::from_ast(source, &root, true);
+        let (combined, live) = Analysis::of_and_live(source, true, true);
+        let (combined_no_live, no_live) = Analysis::of_and_live(source, false, false);
+        let expected = Analysis::of(source);
+
+        assert_eq!(from_ast.stats, expected.stats);
+        assert_eq!(from_ast.blocks, expected.blocks);
+        assert_eq!(from_ast.outline, expected.outline);
+        assert_eq!(from_ast.syntax_spans, expected.syntax_spans);
+        assert_eq!(from_ast.content_hash, expected.content_hash);
+
+        assert_eq!(combined.stats, expected.stats);
+        assert_eq!(combined.blocks, expected.blocks);
+        assert_eq!(combined.outline, expected.outline);
+        assert_eq!(combined.syntax_spans, expected.syntax_spans);
+        assert_eq!(combined.content_hash, expected.content_hash);
+        assert_eq!(live, Some(crate::live::blocks_lists_and_editables(source)));
+
+        assert_eq!(combined_no_live.stats, expected.stats);
+        assert_eq!(combined_no_live.blocks, expected.blocks);
+        assert_eq!(combined_no_live.outline, expected.outline);
+        assert_eq!(combined_no_live.content_hash, expected.content_hash);
+        assert!(combined_no_live.syntax_spans.is_empty());
+        assert!(no_live.is_none());
+    }
+
+    #[test]
+    fn of_large_extracts_atx_headings_and_skips_fences() {
+        let source = concat!(
+            "# Title ###\n",
+            "\n",
+            "Paragraph text\n",
+            "continues here.\n",
+            "\n",
+            "````markdown\n",
+            "# Not a heading\n",
+            "```\n",
+            "## Still inside fence\n",
+            "````\n",
+            "\n",
+            "~~~python\n",
+            "### Comment inside tilde fence\n",
+            "\n",
+            "#### Blank line still inside fence\n",
+            "~~~\n",
+            "\n",
+            "## C# and Heading###\n",
+            "###\tTabbed\t##\n",
+            "####### Seven hashes\n",
+            "#NoSpace\n",
+            "######   \n",
+            "    # Indented four spaces\n",
+        );
+
+        let analysis = Analysis::of_large(source);
+        assert_eq!(analysis.stats, Stats::of(source));
+        assert_eq!(analysis.content_hash, content_hash(source));
+        assert!(analysis.syntax_spans.is_empty());
+        assert_eq!(analysis.blocks.starts, vec![0, 2, 5, 11, 17]);
+        assert_eq!(
+            analysis.outline,
+            vec![
+                Heading {
+                    level: 1,
+                    text: "Title".into(),
+                    line: 0,
+                },
+                Heading {
+                    level: 2,
+                    text: "C# and Heading###".into(),
+                    line: 17,
+                },
+                Heading {
+                    level: 3,
+                    text: "Tabbed".into(),
+                    line: 18,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_text_stops_at_max_ast_depth() {
+        let wrap = |levels: usize, label: &str| {
+            let mut node = Node::Text(markdown::mdast::Text {
+                value: label.into(),
+                position: None,
+            });
+            for _ in 0..levels {
+                node = Node::Emphasis(markdown::mdast::Emphasis {
+                    children: vec![node],
+                    position: None,
+                });
+            }
+            node
+        };
+
+        let shallow = wrap(50, "shallow");
+        assert_eq!(plain_text(&[shallow], 0), "shallow");
+
+        let deep = wrap(160, "deep");
+        assert_eq!(plain_text(&[deep], 0), "");
     }
 }

@@ -6,7 +6,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock, OnceLock},
 };
 
@@ -74,8 +74,6 @@ const PREVIEW_FONT_FAMILIES: &[&str] = &[
     "cambria math",
     "cambria",
     "segoe ui symbol",
-    "segoe ui emoji",
-    "kaiti",
 ];
 
 #[cfg(target_os = "macos")]
@@ -84,7 +82,6 @@ const PREVIEW_FONT_FAMILIES: &[&str] = &[
     "hiragino sans gb",
     "stsong",
     "apple symbols",
-    "apple color emoji",
     "menlo",
 ];
 
@@ -92,10 +89,80 @@ const PREVIEW_FONT_FAMILIES: &[&str] = &[
 const PREVIEW_FONT_FAMILIES: &[&str] = &[
     "noto sans cjk sc",
     "noto serif cjk sc",
-    "noto color emoji",
     "dejavu sans",
     "dejavu serif",
 ];
+
+#[cfg(target_os = "windows")]
+pub const PRIMARY_CJK_FONT: &str = "Microsoft YaHei";
+#[cfg(target_os = "macos")]
+pub const PRIMARY_CJK_FONT: &str = "PingFang SC";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub const PRIMARY_CJK_FONT: &str = "Noto Sans CJK SC";
+
+#[cfg(target_os = "windows")]
+pub const PRIMARY_SYMBOL_FONT: &str = "Segoe UI Symbol";
+#[cfg(target_os = "macos")]
+pub const PRIMARY_SYMBOL_FONT: &str = "Apple Symbols";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub const PRIMARY_SYMBOL_FONT: &str = "DejaVu Sans";
+
+/// Map a system font file read-only so its pages stay file-backed instead of
+/// allocating anonymous heap memory, falling back to a regular read if `mmap`
+/// fails (for example, on empty files or unsupported file systems).
+fn map_font_file(path: &Path) -> Option<Bytes> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => {
+            mem_log(format_args!(
+                "[mem] font lazy-map failed: {}",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    // SAFETY: System font files are treated as immutable read-only assets
+    // for the lifetime of the mapping; `Mmap` only exposes `&[u8]`.
+    if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+        let len = mmap.len();
+        mem_log(format_args!(
+            "[mem] font lazy-map: {} ({len} bytes)",
+            path.display()
+        ));
+        return Some(Bytes::new(mmap));
+    }
+    let loaded = std::fs::read(path).ok().map(Bytes::new);
+    if let Some(ref b) = loaded {
+        mem_log(format_args!(
+            "[mem] font lazy-load fallback: {} ({} bytes)",
+            path.display(),
+            b.len()
+        ));
+    } else {
+        mem_log(format_args!(
+            "[mem] font lazy-map failed: {}",
+            path.display()
+        ));
+    }
+    loaded
+}
+
+/// Temporarily map (or fall back to reading) a font file solely to extract
+/// `FontInfo` metadata without retaining the file bytes in memory.
+fn scan_font_infos(path: &Path) -> Option<(usize, Vec<FontInfo>)> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: System font files are treated as immutable read-only assets
+    // for the duration of metadata scanning; the mapping is dropped on return.
+    if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+        let len = mmap.len();
+        let infos = FontInfo::iter(&mmap).collect();
+        return Some((len, infos));
+    }
+    let data = std::fs::read(path).ok()?;
+    let len = data.len();
+    let infos = FontInfo::iter(&data).collect();
+    Some((len, infos))
+}
 
 /// A font the compiler can use, loaded on first use.
 enum FontSlot {
@@ -119,25 +186,7 @@ impl FontSlot {
                 font,
             } => font
                 .get_or_init(|| {
-                    let bytes = data
-                        .get_or_init(|| {
-                            let loaded = std::fs::read(path).ok().map(Bytes::new);
-                            if let Some(ref b) = loaded {
-                                mem_log(format_args!(
-                                    "[mem] font lazy-load: {} ({} bytes)",
-                                    path.display(),
-                                    b.len()
-                                ));
-                            } else {
-                                mem_log(format_args!(
-                                    "[mem] font lazy-load failed: {}",
-                                    path.display()
-                                ));
-                            }
-                            loaded
-                        })
-                        .as_ref()?
-                        .clone();
+                    let bytes = data.get_or_init(|| map_font_file(path)).as_ref()?.clone();
                     Font::new(bytes, *index)
                 })
                 .clone(),
@@ -201,9 +250,9 @@ pub static BUNDLED_FONTS: LazyLock<FontSet> = LazyLock::new(|| {
 });
 
 /// The bundled fonts plus a small, prioritized subset of system fallback
-/// fonts (CJK, math symbols, emoji) for fast live preview rendering without
-/// scanning every installed font file. Each matched file is read once and
-/// cached in its slot's `OnceLock`.
+/// fonts (CJK, math symbols) for fast live preview rendering without scanning
+/// every installed font file. Metadata is scanned via temporary file-backed
+/// mappings and only fonts that are actually selected are mapped lazily.
 pub static PREVIEW_FONTS: LazyLock<FontSet> = LazyLock::new(|| {
     let (mut book, mut slots) = bundled_fonts();
     let mut database = fontdb::Database::new();
@@ -227,20 +276,16 @@ pub static PREVIEW_FONTS: LazyLock<FontSet> = LazyLock::new(|| {
     let mut file_count = 0usize;
     let mut face_count = 0usize;
     let mut bytes_read = 0usize;
-    let mut preloaded_count = 0usize;
     let log_names = mem_log_path().is_some();
     let mut matched_names = Vec::new();
     for path in files {
-        let Ok(data) = std::fs::read(&path) else {
+        let Some((len, infos)) = scan_font_infos(&path) else {
             continue;
         };
-        let len = data.len();
         bytes_read += len;
-        let bytes = Bytes::new(data);
         let shared = Arc::new(OnceLock::new());
-        let _ = shared.set(Some(bytes.clone()));
         let mut added = 0usize;
-        for (index, info) in FontInfo::iter(&bytes).enumerate() {
+        for (index, info) in infos.into_iter().enumerate() {
             book.push(info);
             slots.push(FontSlot::System {
                 path: path.clone(),
@@ -253,7 +298,6 @@ pub static PREVIEW_FONTS: LazyLock<FontSet> = LazyLock::new(|| {
         if added > 0 {
             file_count += 1;
             face_count += added;
-            preloaded_count += 1;
             if log_names {
                 matched_names.push(
                     path.file_name()
@@ -265,7 +309,7 @@ pub static PREVIEW_FONTS: LazyLock<FontSet> = LazyLock::new(|| {
     }
     if log_names {
         mem_log(format_args!(
-            "[mem] PREVIEW_FONTS init: files={file_count} faces={face_count} bytes={bytes_read} preloaded={preloaded_count} matched=[{}]",
+            "[mem] PREVIEW_FONTS init: files={file_count} faces={face_count} scanned_bytes={bytes_read} preloaded=0 matched=[{}]",
             matched_names.join(", ")
         ));
     }
@@ -277,16 +321,16 @@ pub static PREVIEW_FONTS: LazyLock<FontSet> = LazyLock::new(|| {
             file_count,
             face_count,
             bytes_read,
-            preloaded_count,
+            preloaded_count: 0,
         },
     }
 });
 
 /// The bundled fonts first, then the system's, so documents keep their
 /// designed look while scripts and symbols the bundled fonts lack (CJK,
-/// emoji, …) fall back to installed fonts. Scanning happens once, on first
-/// use, and font data is dropped after indexing so only fonts that are
-/// actually selected are read into memory lazily.
+/// emoji, …) fall back to installed fonts. Metadata is scanned once, on first
+/// use, via temporary file-backed mappings so only fonts that are actually
+/// selected are mapped lazily.
 pub static DOCUMENT_FONTS: LazyLock<FontSet> = LazyLock::new(|| {
     let (mut book, mut slots) = bundled_fonts();
     let mut database = fontdb::Database::new();
@@ -304,13 +348,13 @@ pub static DOCUMENT_FONTS: LazyLock<FontSet> = LazyLock::new(|| {
     let mut face_count = 0usize;
     let mut bytes_read = 0usize;
     for path in files {
-        let Ok(data) = std::fs::read(&path) else {
+        let Some((len, infos)) = scan_font_infos(&path) else {
             continue;
         };
-        bytes_read += data.len();
+        bytes_read += len;
         let shared = Arc::new(OnceLock::new());
         let mut added = 0usize;
-        for (index, info) in FontInfo::iter(&data).enumerate() {
+        for (index, info) in infos.into_iter().enumerate() {
             book.push(info);
             slots.push(FontSlot::System {
                 path: path.clone(),
@@ -524,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_fonts_stay_small_and_preloaded() {
+    fn preview_fonts_stay_small_and_lazy() {
         let preview = &*PREVIEW_FONTS;
         let doc = &*DOCUMENT_FONTS;
         let preview_stats = preview.stats();
@@ -537,10 +581,28 @@ mod tests {
             preview_stats.file_count < doc_stats.file_count,
             "PREVIEW_FONTS ({preview_stats:?}) should match fewer files than DOCUMENT_FONTS ({doc_stats:?})"
         );
-        assert_eq!(preview_stats.preloaded_count, preview_stats.file_count);
-        assert_eq!(preview.preloaded_file_count(), preview_stats.file_count);
+        assert_eq!(preview_stats.preloaded_count, 0);
+        // Other tests in the same process may have already rendered CJK math,
+        // lazily loading a small subset of fonts on demand.
+        assert!(
+            preview.preloaded_file_count() < preview_stats.file_count,
+            "PREVIEW_FONTS should only load fonts on demand, not all {} matched files",
+            preview_stats.file_count
+        );
         assert!(preview_stats.face_count >= preview_stats.file_count);
         assert_eq!(doc_stats.preloaded_count, 0);
+    }
+
+    #[test]
+    fn map_font_file_reads_system_font_and_handles_missing() {
+        assert!(map_font_file(Path::new("__definitely_missing_font__.ttf")).is_none());
+        if let Some(path) = PREVIEW_FONTS.slots.iter().find_map(|slot| match slot {
+            FontSlot::System { path, .. } => Some(path),
+            FontSlot::Bundled(_) => None,
+        }) {
+            let bytes = map_font_file(path).expect("system font should map");
+            assert!(!bytes.is_empty());
+        }
     }
 
     #[test]
